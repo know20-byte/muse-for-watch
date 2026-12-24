@@ -273,6 +273,9 @@ public class BleServer {
             boolean ok = gattServer.addService(service);
             Log.i(TAG, "gatt server open, addService=" + ok
                     + " multiAdv=" + adapter.isMultipleAdvertisementSupported());
+            // addService 是异步的：等 onServiceAdded 再广播，
+            // 否则手机可能在服务就绪前连上，服务发现拿到空数据库并缓存。
+            return;
         }
         startAdvertising();
     }
@@ -625,6 +628,7 @@ public class BleServer {
         @Override
         public void onServiceAdded(int status, BluetoothGattService service) {
             Log.i(TAG, "service added status=" + status);
+            if (status == BluetoothGatt.GATT_SUCCESS) startAdvertising();
         }
 
         @Override

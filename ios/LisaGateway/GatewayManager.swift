@@ -37,6 +37,8 @@ final class GatewayManager: NSObject, ObservableObject {
 
     /// write with response 串行队列：等 didWriteValueFor 回调再写下一帧，
     /// 避免 CoreBluetooth 内部队列溢出丢帧。
+    private var discoveryWatchdog: Timer?
+    private var discoveryRetries = 0
     private var writeQueue: [Data] = []
     private var isWriting = false
 
@@ -96,7 +98,15 @@ final class GatewayManager: NSObject, ObservableObject {
             return
         }
         if let peripheral, peripheral.state == .connected {
-            log("已连接，无需重连")
+            if isConnected {
+                log("已连接，无需重连")
+                return
+            }
+            // 链路连着但服务发现/notify 没完成（常见于手表 App 重装后
+            // iOS 还握着旧 GATT 缓存）：必须断开重连强制重新发现，
+            // 不能把"已连接"当就绪，否则永久卡在"查找服务…"。
+            log("连接未就绪，断开强制重连…")
+            forceReconnect(peripheral)
             return
         }
         log("手动重新扫描")
@@ -176,6 +186,37 @@ final class GatewayManager: NSObject, ObservableObject {
     private func handleConnected(_ peripheral: CBPeripheral) {
         connectionStateText = "已连接，查找服务…"
         peripheral.discoverServices([BLEProtocol.serviceUUID])
+        startDiscoveryWatchdog(peripheral)
+    }
+
+    /// 服务发现看门狗：连接后 8 秒还没就绪（发现/订阅任一步卡住），
+    /// 断开重连。iOS 对同一外设缓存 GATT 数据库，手表 App 重装后
+    /// 旧特征句柄失效时 discoverServices 可能永不回调或订阅无响应，
+    /// 只有断开重连能刷新。最多自动重试 5 次，之后等手动重连。
+    private func startDiscoveryWatchdog(_ peripheral: CBPeripheral) {
+        discoveryWatchdog?.invalidate()
+        discoveryWatchdog = Timer.scheduledTimer(withTimeInterval: 8, repeats: false) { [weak self] _ in
+            guard let self, !self.isConnected,
+                  peripheral.state == .connected else { return }
+            self.discoveryRetries += 1
+            if self.discoveryRetries > 5 {
+                self.log("服务发现多次未完成，请点重新扫描/重连")
+                self.connectionStateText = "服务发现未完成，点重连重试"
+                return
+            }
+            self.log("服务发现超时（第\(self.discoveryRetries)次），断开重连…")
+            self.forceReconnect(peripheral)
+        }
+    }
+
+    private func forceReconnect(_ peripheral: CBPeripheral) {
+        discoveryWatchdog?.invalidate()
+        txCharacteristic = nil
+        rxCharacteristic = nil
+        isConnected = false
+        connectionStateText = "重新连接手表中…"
+        central.cancelPeripheralConnection(peripheral)
+        // didDisconnectPeripheral 里会挂 pending connect + 扫描兜底
     }
 
     private func updateReadyState() {
@@ -185,6 +226,8 @@ final class GatewayManager: NSObject, ObservableObject {
         let wasConnected = isConnected
         isConnected = ready
         if ready {
+            discoveryWatchdog?.invalidate()
+            discoveryRetries = 0
             connectionStateText = "已连接手表"
             if !wasConnected {
                 log("手表连接就绪")
@@ -522,13 +565,16 @@ extension GatewayManager: CBPeripheralDelegate {
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         if let error {
-            log("服务发现失败：\(error.localizedDescription)")
+            log("服务发现失败：\(error.localizedDescription)，断开重连…")
+            forceReconnect(peripheral)
             return
         }
         guard let service = peripheral.services?.first(where: { $0.uuid == BLEProtocol.serviceUUID }) else {
-            log("未找到 Lisa 服务（\(BLEProtocol.serviceUUID.uuidString)）")
+            log("未找到 Lisa 服务，断开重连刷新缓存…")
+            forceReconnect(peripheral)
             return
         }
+        log("已找到 Lisa 服务，查找特征…")
         peripheral.discoverCharacteristics(
             [BLEProtocol.txCharacteristicUUID, BLEProtocol.rxCharacteristicUUID],
             for: service
@@ -556,7 +602,9 @@ extension GatewayManager: CBPeripheralDelegate {
             }
         }
         if txCharacteristic == nil || rxCharacteristic == nil {
-            log("TX/RX 特征不完整（TX=\(txCharacteristic != nil)，RX=\(rxCharacteristic != nil)）")
+            log("TX/RX 特征不完整，断开重连刷新缓存…")
+            forceReconnect(peripheral)
+            return
         }
         updateReadyState()
     }
