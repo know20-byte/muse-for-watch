@@ -34,6 +34,7 @@ public class MainActivity extends Activity {
     private long recStartMs;
     private final Handler ui = new Handler();
     private boolean autoMode; // 按键唤起自动录音：点按钮结束发送
+    private boolean clearArmed; // 清空历史两段确认：第一次点变“确认清空？”
 
     private final Runnable tick = new Runnable() {
         @Override public void run() {
@@ -356,9 +357,35 @@ public class MainActivity extends Activity {
             historyList.addView(empty);
             return;
         }
+        // 清空全部：两段确认防误触；单条长按卡片删除
+        TextView clear = new TextView(this);
+        clear.setText(clearArmed ? "确认清空全部？" : "清空全部");
+        clear.setTextSize(13);
+        clear.setTextColor(clearArmed
+                ? Color.rgb(248, 113, 113) : Color.rgb(120, 130, 150));
+        clear.setGravity(Gravity.CENTER);
+        clear.setPadding(0, 4, 0, 18);
+        clear.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (!clearArmed) {
+                    clearArmed = true;
+                    refreshHistory();
+                    ui.postDelayed(new Runnable() {
+                        @Override public void run() {
+                            if (clearArmed) { clearArmed = false; refreshHistory(); }
+                        }
+                    }, 4000);
+                } else {
+                    clearArmed = false;
+                    Store.clearHistory(MainActivity.this);
+                    refreshHistory();
+                }
+            }
+        });
+        historyList.addView(clear);
         java.text.SimpleDateFormat fmt =
                 new java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.US);
-        for (String line : lines) {
+        for (final String line : lines) {
             String[] parts = line.split("\t", 2);
             String when = "";
             String text = line;
@@ -388,6 +415,13 @@ public class MainActivity extends Activity {
             body.setLineSpacing(0, 1.25f);
             body.setTextColor(Color.rgb(241, 245, 249));
             card.addView(body);
+            card.setOnLongClickListener(new View.OnLongClickListener() {
+                @Override public boolean onLongClick(View v) {
+                    Store.deleteHistoryLine(MainActivity.this, line);
+                    refreshHistory();
+                    return true;
+                }
+            });
             historyList.addView(card);
         }
     }

@@ -32,6 +32,18 @@ public final class Store {
         prefs(ctx).edit().putString("history", sb.toString()).apply();
     }
 
+    public static synchronized void clearHistory(Context ctx) {
+        prefs(ctx).edit().remove("history").apply();
+    }
+
+    public static synchronized void deleteHistoryLine(Context ctx, String line) {
+        java.util.List<String> lines = historyLines(ctx);
+        if (!lines.remove(line)) return;
+        StringBuilder sb = new StringBuilder();
+        for (String l : lines) sb.append(l).append('\n');
+        prefs(ctx).edit().putString("history", sb.toString()).apply();
+    }
+
     public static java.util.List<String> historyLines(Context ctx) {
         java.util.List<String> out = new java.util.ArrayList<String>();
         String h = prefs(ctx).getString("history", "");
