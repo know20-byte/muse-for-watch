@@ -11,3 +11,6 @@ DerivedData/
 # misc
 .DS_Store
 __pycache__/
+
+# prefilled local config (contains real server/token, never commit)
+PrefilledConfig.plist

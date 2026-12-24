@@ -51,6 +51,32 @@ enum ServerClient {
         !configuredBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    /// 预填配置（可选）：自用打包时可在 App 包内放一个 PrefilledConfig.plist，
+    /// 含 serverBaseURL / lisaToken 两键，首次启动自动填入 UserDefaults，
+    /// 省去手动输入。公开仓库不含此文件，逻辑自动跳过；真实地址/token
+    /// 只应出现在本地自用产物里，绝不提交到仓库。
+    /// 触发条件：地址为空，或 token 为空/明显填错（如填成了文件路径）。
+    static func applyPrefilledConfigIfNeeded() {
+        guard let url = Bundle.main.url(forResource: "PrefilledConfig", withExtension: "plist"),
+              let dict = NSDictionary(contentsOf: url) as? [String: String],
+              let base = dict[baseURLDefaultsKey], !base.isEmpty,
+              let token = dict[tokenDefaultsKey], !token.isEmpty else {
+            return
+        }
+        let defaults = UserDefaults.standard
+        let currentBase = (defaults.string(forKey: baseURLDefaultsKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let currentToken = (defaults.string(forKey: tokenDefaultsKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let tokenLooksWrong = currentToken.isEmpty
+            || currentToken.contains("/")
+            || currentToken.hasPrefix("~")
+        if currentBase.isEmpty || tokenLooksWrong {
+            defaults.set(base, forKey: baseURLDefaultsKey)
+            defaults.set(token, forKey: tokenDefaultsKey)
+        }
+    }
+
     // MARK: - 接口
 
     static func uploadVoice(_ data: Data, baseURL: String, token: String) async throws {

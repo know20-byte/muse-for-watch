@@ -7,6 +7,11 @@ struct LisaGatewayApp: App {
     // 同样会走到这里，状态恢复回调才能恢复与手表的连接。
     @StateObject private var gateway = GatewayManager()
 
+    init() {
+        // 自用包内预填配置（若有）在界面读取 UserDefaults 前先填好。
+        ServerClient.applyPrefilledConfigIfNeeded()
+    }
+
     var body: some Scene {
         WindowGroup {
             ContentView()
