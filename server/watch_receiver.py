@@ -125,10 +125,34 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(413, {"ok": False, "error": "too large"})
                 return
             os.makedirs(VOICE_INBOX, exist_ok=True)
-            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-            name = "%s-%s.m4a" % (stamp, vtype)
-            with open(os.path.join(VOICE_INBOX, name), "wb") as f:
-                f.write(data)
+            # 文件名必须唯一：队列积压补发时多条语音同秒到达，
+            # 只按秒命名会互相覆盖丢数据（2026-12-25 实测丢 3 条）。
+            # 优先用请求提供的 name（手表录音文件名含毫秒时间戳）清洗后作主体；
+            # 无 name（iOS 网关转发）用微秒后缀；最后 O_EXCL 独占创建兜底。
+            now = datetime.now()
+            stamp = now.strftime("%Y%m%d-%H%M%S")
+            watch_name = os.path.basename(qs.get("name", [""])[0])
+            stem = os.path.splitext(watch_name)[0]
+            stem = "".join(c for c in stem if c.isalnum() or c in "._-")[:80].strip("._-")
+            if stem:
+                base_name = "%s-%s" % (stamp, stem)
+            else:
+                base_name = "%s-%s-%06d" % (stamp, vtype, now.microsecond)
+            name = None
+            for attempt in range(1000):
+                candidate = base_name + ("" if attempt == 0 else "-%d" % (attempt + 1)) + ".m4a"
+                try:
+                    fd = os.open(os.path.join(VOICE_INBOX, candidate),
+                                 os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+                except FileExistsError:
+                    continue
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                name = candidate
+                break
+            if name is None:
+                self._send(500, {"ok": False, "error": "cannot allocate unique filename"})
+                return
             meta = {"type": vtype, "file": name, "bytes": len(data),
                     "received_at": datetime.now().astimezone().isoformat(timespec="seconds"),
                     "watch_name": qs.get("name", [""])[0]}
