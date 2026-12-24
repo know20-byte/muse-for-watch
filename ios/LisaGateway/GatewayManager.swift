@@ -41,6 +41,14 @@ final class GatewayManager: NSObject, ObservableObject {
     private var discoveryRetries = 0
     private var writeQueue: [Data] = []
     private var isWriting = false
+    /// write withResponse 看门狗：didWriteValueFor 超时未回调说明链路假死，
+    /// 断开重连而不是让写队列永久卡住（回复帧永远发不出去）。
+    private var writeWatchdog: Timer?
+    /// 服务未找到时的重连退避：3 秒起指数退避、上限约 30 秒，连上重置。
+    /// 实测息屏时手表 GATT 服务未起，立即重连会同秒紧循环刷日志且更连不上。
+    private var reconnectBackoffAttempt = 0
+    private var reconnectBackoffTimer: Timer?
+    private var suppressImmediateReconnect = false
 
     // MARK: - 语音接收
 
@@ -93,6 +101,9 @@ final class GatewayManager: NSObject, ObservableObject {
 
     /// 手动重新扫描/重连（界面按钮）。
     func restartConnection() {
+        reconnectBackoffAttempt = 0
+        reconnectBackoffTimer?.invalidate()
+        suppressImmediateReconnect = false
         guard central.state == .poweredOn else {
             log("蓝牙未开启，无法扫描")
             return
@@ -209,14 +220,32 @@ final class GatewayManager: NSObject, ObservableObject {
         }
     }
 
-    private func forceReconnect(_ peripheral: CBPeripheral) {
+    private func forceReconnect(_ peripheral: CBPeripheral, withBackoff: Bool = false) {
         discoveryWatchdog?.invalidate()
+        writeWatchdog?.invalidate()
         txCharacteristic = nil
         rxCharacteristic = nil
         isConnected = false
         connectionStateText = "重新连接手表中…"
+        if withBackoff {
+            // 退避：先断开，didDisconnectPeripheral 不立即重连，
+            // 等退避计时结束再挂 pending connect + 扫描，给手表服务自愈时间。
+            let delay = min(30.0, 3.0 * pow(2.0, Double(reconnectBackoffAttempt)))
+            reconnectBackoffAttempt += 1
+            suppressImmediateReconnect = true
+            log("退避 \(Int(delay)) 秒后重连（第\(reconnectBackoffAttempt)次）")
+            reconnectBackoffTimer?.invalidate()
+            reconnectBackoffTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+                guard let self else { return }
+                self.suppressImmediateReconnect = false
+                if peripheral.state == .disconnected {
+                    self.central.connect(peripheral, options: self.connectOptions)
+                }
+                self.startScan()
+            }
+        }
         central.cancelPeripheralConnection(peripheral)
-        // didDisconnectPeripheral 里会挂 pending connect + 扫描兜底
+        // 非退避路径：didDisconnectPeripheral 里会挂 pending connect + 扫描兜底
     }
 
     private func updateReadyState() {
@@ -228,6 +257,9 @@ final class GatewayManager: NSObject, ObservableObject {
         if ready {
             discoveryWatchdog?.invalidate()
             discoveryRetries = 0
+            reconnectBackoffAttempt = 0
+            reconnectBackoffTimer?.invalidate()
+            suppressImmediateReconnect = false
             connectionStateText = "已连接手表"
             if !wasConnected {
                 log("手表连接就绪")
@@ -257,6 +289,15 @@ final class GatewayManager: NSObject, ObservableObject {
         let data = writeQueue.removeFirst()
         isWriting = true
         peripheral.writeValue(data, for: rxCharacteristic, type: .withResponse)
+        writeWatchdog?.invalidate()
+        writeWatchdog = Timer.scheduledTimer(withTimeInterval: 15, repeats: false) { [weak self] _ in
+            guard let self, self.isWriting else { return }
+            self.log("写入手表超时（15 秒无回调），断开重连…")
+            self.isWriting = false
+            if let peripheral = self.peripheral {
+                self.forceReconnect(peripheral, withBackoff: true)
+            }
+        }
     }
 
     private func sendStatus(_ text: String) {
@@ -378,6 +419,15 @@ final class GatewayManager: NSObject, ObservableObject {
             if force { log("手表未连接，暂不拉取回复") }
             return
         }
+        // 回复已发、手表 ack 未回且在 60 秒重发间隔内：不重复拉取/重发/刷日志。
+        // 服务器上同一条回复会一直被 serve 到 ack 为止，拉了也只是同一条。
+        if let pendingReplyId, let sentAt = pendingReplySentAt,
+           Date().timeIntervalSince(sentAt) < replyResendInterval {
+            if force {
+                log("回复 id=\(pendingReplyId) 已发送，等待手表 ack（60 秒内不重发）")
+            }
+            return
+        }
         guard !isPollingReply else { return }
         guard ServerClient.isConfigured else {
             if force || !didWarnNoServer {
@@ -408,8 +458,7 @@ final class GatewayManager: NSObject, ObservableObject {
                     if reply.id == self.pendingReplyId,
                        let sentAt = self.pendingReplySentAt,
                        Date().timeIntervalSince(sentAt) < self.replyResendInterval {
-                        // 已发给手表、只是 ack 还没回来，避免重复发送。
-                        self.log("回复 id=\(reply.id) 已发送，等待手表 ack")
+                        // 已发给手表、只是 ack 还没回来，避免重复发送（不刷日志）。
                     } else {
                         self.sendReply(reply)
                     }
@@ -544,6 +593,7 @@ extension GatewayManager: CBCentralManagerDelegate {
     ) {
         let reason = error?.localizedDescription ?? "正常断开"
         log("手表已断开（\(reason)），自动重连中")
+        writeWatchdog?.invalidate()
         txCharacteristic = nil
         rxCharacteristic = nil
         writeQueue.removeAll()
@@ -553,6 +603,11 @@ extension GatewayManager: CBCentralManagerDelegate {
         pendingReplySentAt = nil
         isConnected = false
         connectionStateText = "已断开，自动重连中…"
+        if suppressImmediateReconnect {
+            // 退避中：重连由 reconnectBackoffTimer 到期触发，这里不立即 connect，
+            // 否则服务未找到时会同秒紧循环。
+            return
+        }
         // pending connect 不超时，手表回来自动连；扫描作兜底。
         central.connect(peripheral, options: connectOptions)
         startScan()
@@ -566,12 +621,12 @@ extension GatewayManager: CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         if let error {
             log("服务发现失败：\(error.localizedDescription)，断开重连…")
-            forceReconnect(peripheral)
+            forceReconnect(peripheral, withBackoff: true)
             return
         }
         guard let service = peripheral.services?.first(where: { $0.uuid == BLEProtocol.serviceUUID }) else {
             log("未找到 Lisa 服务，断开重连刷新缓存…")
-            forceReconnect(peripheral)
+            forceReconnect(peripheral, withBackoff: true)
             return
         }
         log("已找到 Lisa 服务，查找特征…")
@@ -603,7 +658,7 @@ extension GatewayManager: CBPeripheralDelegate {
         }
         if txCharacteristic == nil || rxCharacteristic == nil {
             log("TX/RX 特征不完整，断开重连刷新缓存…")
-            forceReconnect(peripheral)
+            forceReconnect(peripheral, withBackoff: true)
             return
         }
         updateReadyState()
@@ -647,6 +702,7 @@ extension GatewayManager: CBPeripheralDelegate {
         didWriteValueFor characteristic: CBCharacteristic,
         error: Error?
     ) {
+        writeWatchdog?.invalidate()
         isWriting = false
         if let error {
             log("写入手表失败：\(error.localizedDescription)")

@@ -97,11 +97,15 @@
 1. **前台服务常驻**：`CollectService` 低优先级常驻通知 + `START_STICKY`。
 2. **开机自启**：`BootReceiver` 收 `BOOT_COMPLETED` 拉起前台服务。
 3. **Exact alarm 唤醒**：每 25 秒 `setExactAndAllowWhileIdle(RTC_WAKEUP)`
-   唤醒轮询/队列扫描——息屏/Doze 时主线程 Handler 随 CPU 休眠停摆，靠它兜底。
+   唤醒轮询/队列扫描——息屏/Doze 时主线程 Handler 随 CPU 休眠停摆，靠它兜底；
+   闹钟处理时先 `ble.ensureRunning()` 自愈广播/GATT 服务，再补发队列，
+   服务死了不用等用户打开 App。
 4. **20 秒主循环**：上传队列扫描、回复轮询（BLE 连接时跳过）、BLE 看门狗、
    pending ack 补发。
-5. **WakeLock**：HTTP 轮询期间持 `PARTIAL_WAKE_LOCK`（上限 120 秒）；
-   音频播放用 `MediaPlayer.setWakeMode`。
+5. **WakeLock**：语音上传全程、收到 BLE 回复到朗读完成 ack 发出期间、
+   HTTP 轮询期间都持 `PARTIAL_WAKE_LOCK`（单次上限 3 分钟防漏放，
+   活动结束即释放）——息屏时 CPU 睡眠会暂停上传线程与 BLE 分帧 pump，
+   不持锁语音会卡队列、回复不朗读。音频播放另用 `MediaPlayer.setWakeMode`。
 6. **卡死看门狗**：朗读状态 90 秒未复位强制复位；TTS 初始化 15 秒超时兜底；
    BLE 单帧 notify 5 秒超时判失败，队列不永久卡死；上传防并发锁。
 7. **落盘队列**：录音先落盘入队，发送成功才删；进程被杀重启后继续发。

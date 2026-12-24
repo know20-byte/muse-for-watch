@@ -46,6 +46,55 @@ public class CollectService extends Service {
     private final java.util.concurrent.atomic.AtomicBoolean uploading =
             new java.util.concurrent.atomic.AtomicBoolean(false);
 
+    // ---- 息屏 WakeLock ----
+    // 实测（2026-12-25）：息屏后 CPU 睡眠会暂停上传线程与 BleServer 主线程
+    // Handler 看门狗，语音卡在队列、回复不朗读/不 ack。语音上传全程、收到
+    // 回复到朗读完成 ack 发出期间必须持 PARTIAL_WAKE_LOCK；两把锁分开，
+    // setReferenceCounted(false) + isHeld 检查保证重复 acquire/release 安全，
+    // acquire 带超时上限防漏放把电耗干，活动结束即释放。
+    private PowerManager.WakeLock uploadWakeLock;
+    private PowerManager.WakeLock replyWakeLock;
+    private volatile String replyWakeLockForId = null;
+
+    private synchronized PowerManager.WakeLock wakeLockFor(boolean upload) {
+        PowerManager.WakeLock wl = upload ? uploadWakeLock : replyWakeLock;
+        if (wl == null) {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,
+                    upload ? "LisaWatch:upload" : "LisaWatch:reply");
+            wl.setReferenceCounted(false);
+            if (upload) uploadWakeLock = wl; else replyWakeLock = wl;
+        }
+        return wl;
+    }
+
+    private void acquireUploadWakeLock() {
+        try { wakeLockFor(true).acquire(180000); } catch (Exception ignored) {}
+    }
+
+    private void releaseUploadWakeLock() {
+        try {
+            PowerManager.WakeLock wl = wakeLockFor(true);
+            if (wl.isHeld()) wl.release();
+        } catch (Exception ignored) {}
+    }
+
+    private void acquireReplyWakeLock(String replyId) {
+        replyWakeLockForId = replyId;
+        try { wakeLockFor(false).acquire(180000); } catch (Exception ignored) {}
+    }
+
+    // 只释放当前回复持有的锁，避免重复/空回复的 ack 误放正在朗读那条的锁
+    private void releaseReplyWakeLock(String replyId) {
+        if (replyId != null && replyWakeLockForId != null
+                && !replyId.equals(replyWakeLockForId) && playingReply) return;
+        replyWakeLockForId = null;
+        try {
+            PowerManager.WakeLock wl = wakeLockFor(false);
+            if (wl.isHeld()) wl.release();
+        } catch (Exception ignored) {}
+    }
+
     // ---- 本地 TTS（sherpa-onnx 引擎，Piper zh_CN-huayan 中文女声）----
     private static final String TTS_ENGINE = "com.k2fsa.sherpa.onnx.tts.engine";
     private android.speech.tts.TextToSpeech tts;
@@ -117,6 +166,7 @@ public class CollectService extends Service {
     // 本地朗读回复文字；朗读失败且有音频兜底时改播音频。viaBle 决定 ack 通道。
     private void speakText(final String text, final String replyId, final File audioFallback,
                            final boolean viaBle) {
+        acquireReplyWakeLock(replyId);
         playingReply = true;
         playingSince = System.currentTimeMillis();
         lastPlayedReplyId = replyId;
@@ -190,7 +240,18 @@ public class CollectService extends Service {
             bleReadyForUi = ready;
             Log.i(TAG, "ble ready=" + ready);
             if (ready) {
-                // 连上先报状态，并补发断线期间欠的 ack；队列里积压的语音也立刻试发
+                // 连上先报状态，并补发断线期间欠的 ack；队列里积压的语音也立刻试发。
+                // 息屏重连时先持锁，补发/排空期间不让 CPU 再睡过去。
+                if (queuedVoiceCount() > 0) acquireUploadWakeLock();
+                if (pendingAckId != null) {
+                    acquireReplyWakeLock(pendingAckId);
+                    final String ackId = pendingAckId;
+                    handler.postDelayed(new Runnable() {
+                        @Override public void run() {
+                            if (!playingReply) releaseReplyWakeLock(ackId);
+                        }
+                    }, 10000);
+                }
                 if (ble != null) ble.sendStatus("ok queue=" + queuedVoiceCount());
                 retryPendingAck();
                 uploadVoiceQueue();
@@ -198,6 +259,8 @@ public class CollectService extends Service {
         }
 
         @Override public void onBleReplyText(String replyId, String text) {
+            // 收到回复即持锁，直到朗读完成 ack 发出（ackReply 里释放）
+            acquireReplyWakeLock(replyId);
             if (text == null || text.trim().length() == 0) {
                 ackReply(replyId, true);
                 return;
@@ -308,6 +371,10 @@ public class CollectService extends Service {
                 uploadVoiceQueue();
             } else if (ACTION_POLL_REPLY.equals(a)) {
                 schedulePollAlarm(this);
+                // 息屏自愈：exact alarm 把 CPU 拉起后先恢复广播/GATT 服务，
+                // 再补发队列语音与轮询回复，服务死了不用等用户打开 App。
+                if (ble != null) ble.ensureRunning();
+                retryPendingAck();
                 uploadVoiceQueue();
                 pollReply();
             }
@@ -347,6 +414,8 @@ public class CollectService extends Service {
         if (!uploading.compareAndSet(false, true)) return;
         new Thread(new Runnable() {
             @Override public void run() {
+              // 上传全程持锁（BLE 分帧 pump 靠主线程 Handler，息屏暂停即卡死）
+              acquireUploadWakeLock();
               try {
                 List<File> files = new ArrayList<File>();
                 File[] a = voiceQueueDir(CollectService.this).listFiles();
@@ -358,6 +427,7 @@ public class CollectService extends Service {
                     if (b != null) for (File f : b) if (f.getName().endsWith(".m4a")) files.add(f);
                 }
                 for (File f : files) {
+                    acquireUploadWakeLock(); // 每条刷新 3 分钟上限，队列长也不中途睡
                     if (f.length() < 1000) {
                         Log.i(TAG, "voice file too small (mic permission?), delete " + f.getName());
                         f.delete();
@@ -380,6 +450,7 @@ public class CollectService extends Service {
                 }
               } finally {
                 uploading.set(false);
+                releaseUploadWakeLock();
               }
             }
         }).start();
@@ -429,6 +500,7 @@ public class CollectService extends Service {
         if (playingReply && System.currentTimeMillis() - playingSince > 90000) {
             Log.i(TAG, "playingReply stuck >90s, force reset");
             playingReply = false;
+            releaseReplyWakeLock(lastPlayedReplyId);
         }
         if (playingReply) return;
         // BLE 已连接：回复由网关经蓝牙推送，不再 HTTP 轮询（省电，也避免双通道重复下发）
@@ -510,6 +582,7 @@ public class CollectService extends Service {
     }
 
     private void playReply(File f, final String replyId) {
+        acquireReplyWakeLock(replyId);
         playingReply = true;
         playingSince = System.currentTimeMillis();
         lastPlayedReplyId = replyId;
@@ -539,6 +612,7 @@ public class CollectService extends Service {
                     Log.e(TAG, "reply playback error what=" + what + " extra=" + extra);
                     m.release();
                     playingReply = false;
+                    ackReply(replyId);
                     return true;
                 }
             });
@@ -548,6 +622,7 @@ public class CollectService extends Service {
         } catch (Exception e) {
             Log.e(TAG, "playReply fail: " + e);
             playingReply = false;
+            ackReply(replyId);
         }
     }
 
@@ -564,9 +639,18 @@ public class CollectService extends Service {
         if (viaBle) {
             if (ble != null && ble.isReady()) ble.sendAck(replyId);
             // 未连接：留 pending，重连时 retryPendingAck 补发
+            // ack 帧入队后延迟释放回复锁，给 pump/onNotificationSent 留 CPU 时间
+            handler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (!playingReply) releaseReplyWakeLock(replyId);
+                }
+            }, 5000);
         } else {
             new Thread(new Runnable() {
-                @Override public void run() { ackReplySync(replyId); }
+                @Override public void run() {
+                    ackReplySync(replyId);
+                    if (!playingReply) releaseReplyWakeLock(replyId);
+                }
             }).start();
         }
     }
@@ -608,6 +692,12 @@ public class CollectService extends Service {
 
     @Override
     public void onDestroy() {
+        releaseUploadWakeLock();
+        replyWakeLockForId = null;
+        try {
+            PowerManager.WakeLock wl = wakeLockFor(false);
+            if (wl.isHeld()) wl.release();
+        } catch (Exception ignored) {}
         bleReadyForUi = false;
         if (ble != null) ble.stop();
         if (tts != null) { try { tts.stop(); tts.shutdown(); } catch (Exception ignored) {} }

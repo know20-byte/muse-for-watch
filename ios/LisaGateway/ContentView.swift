@@ -185,11 +185,17 @@ struct ContentView: View {
                             .font(.title3.weight(.semibold))
                             .foregroundColor(Palette.textPrimary)
                             .lineLimit(1)
+                            .truncationMode(.tail)
                             .minimumScaleFactor(0.8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .layoutPriority(0)
 
                         Text(badgeText)
                             .font(.caption2.weight(.semibold))
                             .foregroundColor(kind.color)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(1)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
                             .background(Capsule().fill(kind.color.opacity(0.16)))
@@ -279,8 +285,16 @@ struct ContentView: View {
                     Group {
                         if showToken {
                             TextField("X-Lisa-Token", text: $token)
-                        } else {
+                        } else if token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             SecureField("X-Lisa-Token", text: $token)
+                        } else {
+                            // 预填/已保存 token：SecureField 对外部写入的值常不渲染圆点，
+                            // 看着像空的。固定显示 8 个掩码点（不暴露真实长度/值），
+                            // 点眼睛切换到可编辑明文框。
+                            Text("••••••••")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                                .onTapGesture { showToken = true }
                         }
                     }
                     .textInputAutocapitalization(.never)
