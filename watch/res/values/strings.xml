@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_desc">长按手表上键唤起 Lisa 录音。只拦截按键，不读取屏幕内容。</string>
+</resources>

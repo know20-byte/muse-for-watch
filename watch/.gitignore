@@ -1,0 +1,9 @@
+# 构建产物与本地签名材料不进仓库
+build/
+*.apk
+*.apk.idsig
+*.keystore
+local.properties
+.gradle/
+.idea/
+*.iml

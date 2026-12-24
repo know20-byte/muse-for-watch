@@ -1,0 +1,13 @@
+# secrets / local config
+token.txt
+*.keystore
+# build outputs
+build/
+*.apk
+*.ipa
+*.idsig
+DerivedData/
+*.xcodeproj/
+# misc
+.DS_Store
+__pycache__/

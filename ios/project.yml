@@ -1,0 +1,75 @@
+# XcodeGen 工程定义。CI / 本地先运行 `xcodegen generate` 生成 LisaGateway.xcodeproj，
+# 生成的 .xcodeproj 不进仓库（见 .gitignore）。
+name: LisaGateway
+options:
+  bundleIdPrefix: com.lisa
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    # 代码按 Swift 5 语言模式编写；minimal 避免新版 Xcode 把并发警告升级为错误。
+    SWIFT_STRICT_CONCURRENCY: minimal
+
+targets:
+  LisaGateway:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: LisaGateway
+        excludes:
+          - "Info.plist"
+          - "LisaGateway.entitlements"
+    # Info.plist 由 XcodeGen 依据下面 properties 生成到该路径；
+    # 仓库里提交的 Info.plist 与生成结果一致，方便直接阅读。
+    info:
+      path: LisaGateway/Info.plist
+      properties:
+        CFBundleDisplayName: Muse for Watch
+        CFBundleExecutable: "$(EXECUTABLE_NAME)"
+        CFBundleIdentifier: "$(PRODUCT_BUNDLE_IDENTIFIER)"
+        CFBundleInfoDictionaryVersion: "6.0"
+        CFBundleName: "$(PRODUCT_NAME)"
+        CFBundlePackageType: APPL
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        LSRequiresIPhoneOS: true
+        NSBluetoothAlwaysUsageDescription: "Muse for Watch 需要蓝牙连接手表，把手表语音转发到你自己的服务器，并把回复文字发回手表。"
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+          UISceneConfigurations: {}
+        # 空的 UILaunchScreen 字典即表示使用系统默认启动屏（全屏运行），无需 storyboard。
+        UILaunchScreen: {}
+        UIBackgroundModes:
+          - bluetooth-central
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+    # 不需要推送等特殊 entitlement；保留空文件便于签名工具处理。
+    entitlements:
+      path: LisaGateway/LisaGateway.entitlements
+      properties: {}
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.lisa.gateway
+        PRODUCT_NAME: LisaGateway
+        INFOPLIST_FILE: LisaGateway/Info.plist
+        GENERATE_INFOPLIST_FILE: "NO"
+        CODE_SIGN_ENTITLEMENTS: LisaGateway/LisaGateway.entitlements
+        # 1 = iPhone only（手机网关，不需要 iPad 布局）
+        TARGETED_DEVICE_FAMILY: "1"
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+
+# 显式定义 scheme，CI 里 xcodebuild -scheme LisaGateway 才能在无头环境找到它。
+schemes:
+  LisaGateway:
+    build:
+      targets:
+        LisaGateway: all
+    run:
+      config: Debug
+    archive:
+      config: Release

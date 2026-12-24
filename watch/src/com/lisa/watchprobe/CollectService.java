@@ -1,0 +1,620 @@
+package com.lisa.watchprobe;
+
+import android.app.AlarmManager;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.os.Build;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.util.Log;
+
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.ArrayList;
+import java.util.List;
+
+// 前台服务：语音上传队列 + 回复接收/朗读，防杀后台机制都在这里
+// （前台服务常驻、START_STICKY、exact alarm 唤醒、playingReply 看门狗、开机自启见 BootReceiver）。
+// 通道：BLE 已连接（iPhone 网关转发）时语音/回复走蓝牙、停 HTTP 轮询省电；
+// BLE 不可用时回退 HTTP 上传队列 + 每 20 秒轮询接收端。
+// 回复改文字 + 手表本地 TTS 朗读（sherpa-onnx Piper huayan），
+// 音频文件只作本地朗读失败时的兜底。
+public class CollectService extends Service {
+    private static final String TAG = "LisaWatch";
+    public static final String ACTION_UPLOAD_VOICE = "com.lisa.watchprobe.UPLOAD_VOICE";
+    public static final String ACTION_POLL_REPLY = "com.lisa.watchprobe.POLL_REPLY";
+
+    private Handler handler;
+
+    // ---- BLE 通道（手表 peripheral，iPhone 网关 central 转发，见 BleServer）----
+    private BleServer ble;
+    // 给界面状态行读的连接状态
+    public static volatile boolean bleReadyForUi = false;
+    private final java.util.concurrent.atomic.AtomicBoolean uploading =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    // ---- 本地 TTS（sherpa-onnx 引擎，Piper zh_CN-huayan 中文女声）----
+    private static final String TTS_ENGINE = "com.k2fsa.sherpa.onnx.tts.engine";
+    private android.speech.tts.TextToSpeech tts;
+    private volatile boolean ttsReady = false;
+    private volatile String pendingSpeakText = null;
+    private volatile String pendingSpeakId = null;
+    private volatile File pendingSpeakAudio = null;
+    private volatile boolean pendingSpeakViaBle = false;
+
+    private void initTts() {
+        try {
+            tts = new android.speech.tts.TextToSpeech(this,
+                    new android.speech.tts.TextToSpeech.OnInitListener() {
+                        @Override public void onInit(int status) {
+                            if (status == android.speech.tts.TextToSpeech.SUCCESS) {
+                                int r = tts.setLanguage(java.util.Locale.CHINA);
+                                tts.setSpeechRate(1.15f);
+                                tts.setPitch(1.0f);
+                                tts.setOnUtteranceProgressListener(
+                                        new android.speech.tts.UtteranceProgressListener() {
+                                            @Override public void onStart(String id) {
+                                                Log.i(TAG, "tts speak started id=" + id);
+                                            }
+                                            @Override public void onDone(String id) {
+                                                Log.i(TAG, "tts speak done id=" + id);
+                                                playingReply = false;
+                                                ackReply(id, viaBleFor(id));
+                                            }
+                                            @Override public void onError(String id) {
+                                                Log.e(TAG, "tts speak error id=" + id);
+                                                playingReply = false;
+                                                ackReply(id, viaBleFor(id));
+                                            }
+                                        });
+                                ttsReady = true;
+                                Log.i(TAG, "tts ready engine=" + TTS_ENGINE + " setLanguage=" + r);
+                                if (pendingSpeakText != null) {
+                                    String t = pendingSpeakText, id = pendingSpeakId;
+                                    File a = pendingSpeakAudio;
+                                    boolean vb = pendingSpeakViaBle;
+                                    pendingSpeakText = null; pendingSpeakId = null; pendingSpeakAudio = null;
+                                    speakText(t, id, a, vb);
+                                }
+                            } else {
+                                Log.e(TAG, "tts init failed status=" + status);
+                                ttsReady = false;
+                                if (pendingSpeakText != null) {
+                                    String id = pendingSpeakId;
+                                    File a = pendingSpeakAudio;
+                                    boolean vb = pendingSpeakViaBle;
+                                    pendingSpeakText = null; pendingSpeakId = null; pendingSpeakAudio = null;
+                                    if (a != null) playReply(a, id);
+                                    else { playingReply = false; ackReply(id, vb); }
+                                }
+                            }
+                        }
+                    }, TTS_ENGINE);
+        } catch (Exception e) {
+            Log.e(TAG, "tts init exception: " + e);
+            ttsReady = false;
+        }
+    }
+
+    // 该回复是否经 BLE 到达（决定 ack 走蓝牙帧还是 HTTP）
+    private boolean viaBleFor(String replyId) {
+        return replyId != null && replyId.equals(lastPlayedReplyId) && lastReplyViaBle;
+    }
+
+    // 本地朗读回复文字；朗读失败且有音频兜底时改播音频。viaBle 决定 ack 通道。
+    private void speakText(final String text, final String replyId, final File audioFallback,
+                           final boolean viaBle) {
+        playingReply = true;
+        playingSince = System.currentTimeMillis();
+        lastPlayedReplyId = replyId;
+        lastReplyViaBle = viaBle;
+        try {
+            android.os.Vibrator vib = (android.os.Vibrator) getSystemService(VIBRATOR_SERVICE);
+            if (vib != null) vib.vibrate(200);
+        } catch (Exception ignored) {}
+        if (!ttsReady || tts == null) {
+            Log.i(TAG, "tts not ready, queue speak id=" + replyId);
+            pendingSpeakText = text;
+            pendingSpeakId = replyId;
+            pendingSpeakAudio = audioFallback;
+            pendingSpeakViaBle = viaBle;
+            if (tts == null) initTts();
+            // 兜底：15 秒还没朗读起来就复位，避免轮询卡死（playingReply 看门狗 90 秒也会复位）
+            handler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (replyId != null && replyId.equals(pendingSpeakId)) {
+                        Log.e(TAG, "tts speak timeout id=" + replyId);
+                        pendingSpeakText = null; pendingSpeakId = null; pendingSpeakAudio = null;
+                        if (audioFallback != null) playReply(audioFallback, replyId);
+                        else { playingReply = false; ackReply(replyId, viaBle); }
+                    }
+                }
+            }, 15000);
+            return;
+        }
+        try {
+            android.media.AudioManager am =
+                    (android.media.AudioManager) getSystemService(AUDIO_SERVICE);
+            am.setMode(android.media.AudioManager.MODE_NORMAL);
+            am.setSpeakerphoneOn(true);
+        } catch (Exception ignored) {}
+        android.os.Bundle params = new android.os.Bundle();
+        params.putInt(android.speech.tts.TextToSpeech.Engine.KEY_PARAM_STREAM,
+                android.media.AudioManager.STREAM_MUSIC);
+        int r = tts.speak(text, android.speech.tts.TextToSpeech.QUEUE_FLUSH, params, replyId);
+        Log.i(TAG, "tts speak queued id=" + replyId + " result=" + r + " text=" + text);
+        if (r != android.speech.tts.TextToSpeech.SUCCESS) {
+            if (audioFallback != null) playReply(audioFallback, replyId);
+            else { playingReply = false; ackReply(replyId, viaBle); }
+        }
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        handler = new Handler(Looper.getMainLooper());
+        initTts();
+        startForeground(1, buildNotification());
+        ble = new BleServer(this, bleListener);
+        ble.start();
+        // 语音：上传队列扫描 + 每 20 秒轮询回复（BLE 已连接时 pollReply 内部跳过 HTTP）
+        handler.post(new Runnable() {
+            @Override public void run() {
+                if (ble != null) ble.ensureRunning();
+                retryPendingAck();
+                uploadVoiceQueue();
+                pollReply();
+                handler.postDelayed(this, 20000);
+            }
+        });
+        // 息屏时主线程 Handler 定时器随 CPU 休眠停摆，用 AlarmManager 唤醒轮询
+        schedulePollAlarm(this);
+        Log.i(TAG, "service created");
+    }
+
+    private final BleServer.Listener bleListener = new BleServer.Listener() {
+        @Override public void onBleReadyChanged(boolean ready) {
+            bleReadyForUi = ready;
+            Log.i(TAG, "ble ready=" + ready);
+            if (ready) {
+                // 连上先报状态，并补发断线期间欠的 ack；队列里积压的语音也立刻试发
+                if (ble != null) ble.sendStatus("ok queue=" + queuedVoiceCount());
+                retryPendingAck();
+                uploadVoiceQueue();
+            }
+        }
+
+        @Override public void onBleReplyText(String replyId, String text) {
+            if (text == null || text.trim().length() == 0) {
+                ackReply(replyId, true);
+                return;
+            }
+            if (replyId != null && isSeenBleReply(replyId)) {
+                // 已处理过但 ack 没送达，网关重发：只补 ack，不重播、不重复存历史
+                ackReply(replyId, true);
+                return;
+            }
+            markSeenBleReply(replyId);
+            Store.addHistory(CollectService.this, System.currentTimeMillis(), text);
+            Log.i(TAG, "ble reply saved to history id=" + replyId);
+            deliverBleReply(replyId, text, 0);
+        }
+
+        @Override public void onBlePing() {
+            if (ble != null) {
+                ble.sendStatus("ok queue=" + queuedVoiceCount()
+                        + " playing=" + (playingReply ? 1 : 0));
+            }
+        }
+
+        @Override public void onBleStatus(String status) {
+            // 网关连接就绪会发 status "gateway ready"：借机补发积压语音与欠的 ack
+            Log.i(TAG, "ble status from phone: " + status);
+            retryPendingAck();
+            uploadVoiceQueue();
+        }
+
+        @Override public void onBleAckReceived(String id) {
+            Log.i(TAG, "ble ack from phone id=" + id);
+        }
+
+        @Override public void onBleAckSent(String replyId) {
+            if (replyId != null && replyId.equals(pendingAckId) && pendingAckViaBle) {
+                pendingAckId = null;
+            }
+        }
+    };
+
+    // BLE 回复投递：正在朗读上一条时排队等（playingReply 90 秒看门狗兜底复位），
+    // 避免 QUEUE_FLUSH 把上一条冲掉。震动在 speakText 里统一做。
+    private void deliverBleReply(final String replyId, final String text, final int attempt) {
+        handler.post(new Runnable() {
+            @Override public void run() {
+                if (playingReply && attempt < 45) {
+                    handler.postDelayed(new Runnable() {
+                        @Override public void run() {
+                            deliverBleReply(replyId, text, attempt + 1);
+                        }
+                    }, 2000);
+                    return;
+                }
+                speakText(text, replyId, null, true);
+            }
+        });
+    }
+
+    // BLE 回复去重：持久化最近 20 个 replyId（进程被杀重启后网关重发也不重播）
+    private boolean isSeenBleReply(String replyId) {
+        if (replyId == null) return false;
+        String seen = Store.prefs(this).getString("seenBleReplyIds", "");
+        for (String id : seen.split("\n")) if (id.equals(replyId)) return true;
+        return false;
+    }
+
+    private void markSeenBleReply(String replyId) {
+        if (replyId == null) return;
+        java.util.List<String> ids = new java.util.ArrayList<String>();
+        ids.add(replyId);
+        String seen = Store.prefs(this).getString("seenBleReplyIds", "");
+        for (String id : seen.split("\n")) {
+            if (id.length() > 0 && !id.equals(replyId) && ids.size() < 20) ids.add(id);
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String id : ids) sb.append(id).append('\n');
+        Store.prefs(this).edit().putString("seenBleReplyIds", sb.toString()).apply();
+    }
+
+    private int queuedVoiceCount() {
+        File[] a = voiceQueueDir(this).listFiles();
+        int n = 0;
+        if (a != null) for (File f : a) if (f.getName().endsWith(".m4a")) n++;
+        return n;
+    }
+
+    private Notification buildNotification() {
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (Build.VERSION.SDK_INT >= 26) {
+            NotificationChannel ch = new NotificationChannel(
+                    "lisawatch", "Muse for Watch", NotificationManager.IMPORTANCE_LOW);
+            ch.setShowBadge(false);
+            nm.createNotificationChannel(ch);
+        }
+        Notification.Builder b = new Notification.Builder(this, "lisawatch");
+        b.setContentTitle("Muse for Watch");
+        b.setContentText("按住说话，Lisa 语音回复");
+        b.setSmallIcon(android.R.drawable.ic_menu_compass);
+        b.setOngoing(true);
+        return b.build();
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null) {
+            String a = intent.getAction();
+            if (ACTION_UPLOAD_VOICE.equals(a)) {
+                uploadVoiceQueue();
+            } else if (ACTION_POLL_REPLY.equals(a)) {
+                schedulePollAlarm(this);
+                uploadVoiceQueue();
+                pollReply();
+            }
+        }
+        return START_STICKY;
+    }
+
+
+    private static void scheduleAlarm(Context ctx, long atMs, String action, int reqCode) {
+        Intent i = new Intent(ctx, AlarmReceiver.class);
+        i.setAction(action);
+        PendingIntent pi = PendingIntent.getBroadcast(ctx, reqCode, i,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        AlarmManager am = (AlarmManager) ctx.getSystemService(ALARM_SERVICE);
+        try {
+            am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, atMs, pi);
+        } catch (Exception e) {
+            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, atMs, pi);
+        }
+    }
+
+
+    // 每 25 秒用 exact alarm 唤醒一次回复轮询（息屏/Doze 也能跑）
+    public static void schedulePollAlarm(Context ctx) {
+        scheduleAlarm(ctx, System.currentTimeMillis() + 25000L, ACTION_POLL_REPLY, 7);
+    }
+
+    // ---- 语音通道：录音上传队列 + 回复轮询播放 ----
+    public static File voiceQueueDir(Context ctx) {
+        File d = new File(ctx.getFilesDir(), "voice-queue");
+        if (!d.exists()) d.mkdirs();
+        return d;
+    }
+
+    private void uploadVoiceQueue() {
+        // 防并发：20 秒循环/闹钟/录音完成/BLE 连上都会触发，同一文件不能发两遍
+        if (!uploading.compareAndSet(false, true)) return;
+        new Thread(new Runnable() {
+            @Override public void run() {
+              try {
+                List<File> files = new ArrayList<File>();
+                File[] a = voiceQueueDir(CollectService.this).listFiles();
+                if (a != null) for (File f : a) if (f.getName().endsWith(".m4a")) files.add(f);
+                File ext = getExternalFilesDir(null);
+                if (ext != null) {
+                    File eq = new File(ext, "voice-queue");
+                    File[] b = eq.listFiles();
+                    if (b != null) for (File f : b) if (f.getName().endsWith(".m4a")) files.add(f);
+                }
+                for (File f : files) {
+                    if (f.length() < 1000) {
+                        Log.i(TAG, "voice file too small (mic permission?), delete " + f.getName());
+                        f.delete();
+                        continue;
+                    }
+                    // BLE 已连接优先走蓝牙（省 WiFi/热点电）；失败回退 HTTP，
+                    // 手机端收到半截语音因无 voiceEnd 应丢弃，不会与 HTTP 重复入库
+                    boolean sent = false;
+                    if (ble != null && ble.isReady()) {
+                        sent = ble.sendVoiceFile(f);
+                        if (!sent) Log.i(TAG, "ble voice send failed, fallback http " + f.getName());
+                    }
+                    if (!sent) sent = uploadOneVoice(f);
+                    if (sent) {
+                        f.delete();
+                        Log.i(TAG, "voice sent+deleted " + f.getName());
+                    } else {
+                        Log.i(TAG, "voice send failed, keep queued " + f.getName());
+                    }
+                }
+              } finally {
+                uploading.set(false);
+              }
+            }
+        }).start();
+    }
+
+    private boolean uploadOneVoice(File f) {
+        try {
+            String name = f.getName();
+            String type = name.contains("-memo") ? "memo" : "voice";
+            String url = Net.baseUrl(this) + "/watch-voice?type=" + type
+                    + "&name=" + java.net.URLEncoder.encode(name, "UTF-8");
+            HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(15000);
+            conn.setRequestMethod("POST");
+            conn.setRequestProperty("Content-Type", "audio/mp4");
+            conn.setRequestProperty("X-Lisa-Token", Config.TOKEN);
+            conn.setDoOutput(true);
+            conn.setFixedLengthStreamingMode((int) f.length());
+            OutputStream os = conn.getOutputStream();
+            FileInputStream fis = new FileInputStream(f);
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = fis.read(buf)) > 0) os.write(buf, 0, n);
+            fis.close();
+            os.close();
+            int code = conn.getResponseCode();
+            conn.disconnect();
+            Log.i(TAG, "voice post " + name + " type=" + type + " -> " + code);
+            return code >= 200 && code < 300;
+        } catch (Exception e) {
+            Log.e(TAG, "voice post fail: " + e);
+            Net.invalidate();
+            return false;
+        }
+    }
+
+    private volatile boolean playingReply = false;
+    private volatile long playingSince = 0;
+    private volatile String lastPlayedReplyId = null;
+    private volatile boolean lastReplyViaBle = false;
+    private volatile String pendingAckId = null;
+    private volatile boolean pendingAckViaBle = false;
+
+    private void pollReply() {
+        // 播放完成回调可能丢失（录音打断/息屏），playingReply 卡死会让轮询永久停摆：超时强制复位
+        if (playingReply && System.currentTimeMillis() - playingSince > 90000) {
+            Log.i(TAG, "playingReply stuck >90s, force reset");
+            playingReply = false;
+        }
+        if (playingReply) return;
+        // BLE 已连接：回复由网关经蓝牙推送，不再 HTTP 轮询（省电，也避免双通道重复下发）
+        if (ble != null && ble.isReady()) return;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                PowerManager.WakeLock wl = null;
+                try {
+                    PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                    wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LisaWatch:poll");
+                    wl.acquire(120000);
+                    if (pendingAckId != null && !pendingAckViaBle) ackReplySync(pendingAckId);
+                    HttpURLConnection conn = (HttpURLConnection) new URL(
+                            Net.baseUrl(CollectService.this) + "/watch-voice/reply").openConnection();
+                    conn.setConnectTimeout(8000);
+                    conn.setReadTimeout(8000);
+                    conn.setRequestProperty("X-Lisa-Token", Config.TOKEN);
+                    int code = conn.getResponseCode();
+                    if (code == 204) { conn.disconnect(); return; }
+                    if (code != 200) {
+                        Log.i(TAG, "reply poll -> " + code);
+                        conn.disconnect();
+                        return;
+                    }
+                    final String replyId = conn.getHeaderField("X-Reply-Id");
+                    String textB64 = conn.getHeaderField("X-Reply-Text-B64");
+                    String replyText = null;
+                    if (textB64 != null) {
+                        try {
+                            replyText = new String(android.util.Base64.decode(textB64, android.util.Base64.DEFAULT), "UTF-8");
+                            Store.addHistory(CollectService.this, System.currentTimeMillis(), replyText);
+                            Log.i(TAG, "reply text saved to history: " + replyText);
+                        } catch (Exception e) {
+                            Log.i(TAG, "reply text decode fail: " + e.getMessage());
+                        }
+                    }
+                    if (replyId != null && replyId.equals(lastPlayedReplyId)) {
+                        // 已播过但 ack 没送达，服务器重发：只补 ack，不重播
+                        conn.disconnect();
+                        ackReplySync(replyId);
+                        return;
+                    }
+                    // X-Reply-Audio: 1=body 是音频（兜底），0=纯文字回复 body 为空；老 receiver 无此头按有音频
+                    String audioHdr = conn.getHeaderField("X-Reply-Audio");
+                    boolean hasAudio = !"0".equals(audioHdr);
+                    File out = null;
+                    if (hasAudio) {
+                        out = new File(getCacheDir(), "reply.m4a");
+                        InputStream is = conn.getInputStream();
+                        FileOutputStream fos = new FileOutputStream(out);
+                        byte[] buf = new byte[8192];
+                        int n;
+                        while ((n = is.read(buf)) > 0) fos.write(buf, 0, n);
+                        fos.close();
+                        is.close();
+                        Log.i(TAG, "reply downloaded id=" + replyId + " bytes=" + out.length());
+                    }
+                    conn.disconnect();
+                    if (replyText != null && replyText.trim().length() > 0) {
+                        // 文字优先：本地 TTS 立即朗读，音频只作兜底
+                        final String ft = replyText;
+                        final File fa = out;
+                        handler.post(new Runnable() {
+                            @Override public void run() { speakText(ft, replyId, fa, false); }
+                        });
+                    } else if (out != null) {
+                        playReply(out, replyId);
+                    } else {
+                        ackReplySync(replyId);
+                    }
+                } catch (Exception e) {
+                    Log.i(TAG, "reply poll fail: " + e.getMessage());
+                    Net.invalidate();
+                } finally {
+                    if (wl != null && wl.isHeld()) wl.release();
+                }
+            }
+        }).start();
+    }
+
+    private void playReply(File f, final String replyId) {
+        playingReply = true;
+        playingSince = System.currentTimeMillis();
+        lastPlayedReplyId = replyId;
+        try {
+            android.os.Vibrator vib = (android.os.Vibrator) getSystemService(VIBRATOR_SERVICE);
+            if (vib != null) vib.vibrate(200);
+        } catch (Exception ignored) {}
+        try {
+            android.media.AudioManager am =
+                    (android.media.AudioManager) getSystemService(AUDIO_SERVICE);
+            am.setMode(android.media.AudioManager.MODE_NORMAL);
+            am.setSpeakerphoneOn(true);
+            final android.media.MediaPlayer mp = new android.media.MediaPlayer();
+            mp.setWakeMode(CollectService.this, PowerManager.PARTIAL_WAKE_LOCK);
+            mp.setAudioStreamType(android.media.AudioManager.STREAM_MUSIC);
+            mp.setDataSource(f.getAbsolutePath());
+            mp.setOnCompletionListener(new android.media.MediaPlayer.OnCompletionListener() {
+                @Override public void onCompletion(android.media.MediaPlayer m) {
+                    Log.i(TAG, "reply playback completed id=" + replyId);
+                    m.release();
+                    playingReply = false;
+                    ackReply(replyId);
+                }
+            });
+            mp.setOnErrorListener(new android.media.MediaPlayer.OnErrorListener() {
+                @Override public boolean onError(android.media.MediaPlayer m, int what, int extra) {
+                    Log.e(TAG, "reply playback error what=" + what + " extra=" + extra);
+                    m.release();
+                    playingReply = false;
+                    return true;
+                }
+            });
+            mp.prepare();
+            mp.start();
+            Log.i(TAG, "reply playback started id=" + replyId);
+        } catch (Exception e) {
+            Log.e(TAG, "playReply fail: " + e);
+            playingReply = false;
+        }
+    }
+
+    private void ackReply(final String replyId) {
+        ackReply(replyId, viaBleFor(replyId));
+    }
+
+    // ack 按回复来源选通道：BLE 回复回 ack 帧，HTTP 回复 POST ack。
+    // 失败保留 pendingAckId，20 秒循环 / BLE 重连时补发。
+    private void ackReply(final String replyId, final boolean viaBle) {
+        if (replyId == null) return;
+        pendingAckId = replyId;
+        pendingAckViaBle = viaBle;
+        if (viaBle) {
+            if (ble != null && ble.isReady()) ble.sendAck(replyId);
+            // 未连接：留 pending，重连时 retryPendingAck 补发
+        } else {
+            new Thread(new Runnable() {
+                @Override public void run() { ackReplySync(replyId); }
+            }).start();
+        }
+    }
+
+    private void retryPendingAck() {
+        final String id = pendingAckId;
+        if (id == null) return;
+        if (pendingAckViaBle) {
+            if (ble != null && ble.isReady()) ble.sendAck(id);
+        } else {
+            new Thread(new Runnable() {
+                @Override public void run() { ackReplySync(id); }
+            }).start();
+        }
+    }
+
+    // 同步 ack（调用方已在后台线程）；失败保留 pendingAckId，下次轮询先补 ack
+    private void ackReplySync(String replyId) {
+        if (replyId == null) return;
+        try {
+            String url = Net.baseUrl(CollectService.this) + "/watch-voice/reply/ack?id="
+                    + java.net.URLEncoder.encode(replyId, "UTF-8");
+            HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(8000);
+            conn.setRequestMethod("POST");
+            conn.setRequestProperty("X-Lisa-Token", Config.TOKEN);
+            conn.setDoOutput(true);
+            conn.getOutputStream().close();
+            int code = conn.getResponseCode();
+            Log.i(TAG, "reply ack " + replyId + " -> " + code);
+            conn.disconnect();
+            if (code >= 200 && code < 300 && replyId.equals(pendingAckId)) pendingAckId = null;
+        } catch (Exception e) {
+            Log.e(TAG, "ack fail: " + e);
+            pendingAckId = replyId;
+        }
+    }
+
+    @Override
+    public void onDestroy() {
+        bleReadyForUi = false;
+        if (ble != null) ble.stop();
+        if (tts != null) { try { tts.stop(); tts.shutdown(); } catch (Exception ignored) {} }
+        super.onDestroy();
+        Log.i(TAG, "service destroyed");
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) { return null; }
+}

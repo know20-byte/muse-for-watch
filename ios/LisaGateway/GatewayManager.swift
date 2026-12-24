@@ -1,0 +1,608 @@
+import Combine
+import CoreBluetooth
+import Foundation
+import UIKit
+
+/// 网关核心：CoreBluetooth central 连接手表（peripheral），
+/// 把手表语音转发到服务器，把服务器回复文字分帧发回手表。
+///
+/// 后台保活说明（iOS 限制，务必理解）：
+/// - Info.plist 声明了 `bluetooth-central` 后台模式，并给 CBCentralManager
+///   传了 restore identifier。App 被系统挂起/终止后，蓝牙连接事件
+///   （连接、断开、notify 到达）会把 App 在后台重新拉起，
+///   `centralManager(_:willRestoreState:)` 里恢复外设对象。
+/// - 但用户在多任务界面手动上滑杀掉 App 后，状态恢复失效，
+///   必须手动重新打开 App 才会恢复连接。这是 iOS 的系统行为，无法绕过。
+/// - 后台被唤醒后只有有限执行时间（通常约 10 秒量级），所以上传/拉取
+///   都用 beginBackgroundTask 争取时间，并且不在后台做长轮询；
+///   15 秒定时器只在前台有效。后台回复送达主要靠：语音上传后立即拉取、
+///   手表 ping 唤醒时拉取、重新连接时拉取。建议手表端每 30–60 秒发一次 ping。
+/// - delegate 回调统一在主队列执行（queue: .main）。语音分片流量很小，
+///   主队列足够，且 @Published 状态更新无需再切线程。
+final class GatewayManager: NSObject, ObservableObject {
+
+    // MARK: - UI 状态
+
+    @Published private(set) var connectionStateText = "等待蓝牙…"
+    @Published private(set) var isConnected = false
+    @Published private(set) var logs: [String] = []
+
+    // MARK: - 蓝牙状态（只在主队列访问）
+
+    private var central: CBCentralManager!
+    private var peripheral: CBPeripheral?
+    private var txCharacteristic: CBCharacteristic?
+    private var rxCharacteristic: CBCharacteristic?
+    private var nextSeq: UInt16 = 0
+
+    /// write with response 串行队列：等 didWriteValueFor 回调再写下一帧，
+    /// 避免 CoreBluetooth 内部队列溢出丢帧。
+    private var writeQueue: [Data] = []
+    private var isWriting = false
+
+    // MARK: - 语音接收
+
+    private var voiceBuffer = Data()
+    private var voiceFileName = ""
+    private var isReceivingVoice = false
+    /// 防止异常流量把内存撑爆：单段语音上限 10 MB（m4a 语音远小于此）。
+    private let maxVoiceBytes = 10 * 1024 * 1024
+
+    // MARK: - 回复转发
+
+    private var pollTimer: Timer?
+    private var isPollingReply = false
+    /// 已发给手表、等待 ack 的回复。ack 丢失时靠它避免每 15 秒重复发送；
+    /// 超过 resendInterval 仍未 ack 才重发（手表端应按 replyId 去重）。
+    private var pendingReplyId: String?
+    private var pendingReplySentAt: Date?
+    private let replyResendInterval: TimeInterval = 60
+    private var didWarnNoServer = false
+
+    private let knownPeripheralDefaultsKey = "knownPeripheralIdentifier"
+    private static let restoreIdentifier = "com.lisa.gateway.central"
+
+    // MARK: - 初始化
+
+    override init() {
+        super.init()
+        // 在 App 启动（含后台被蓝牙事件拉起）时就创建 central，
+        // 状态恢复回调才能及时拿到外设。首次启动会弹蓝牙权限框。
+        central = CBCentralManager(
+            delegate: self,
+            queue: .main,
+            options: [
+                CBCentralManagerOptionRestoreIdentifierKey: Self.restoreIdentifier,
+                CBCentralManagerOptionShowPowerAlertKey: true
+            ]
+        )
+        // 前台定时拉取回复；后台定时器会被系统挂起，见类注释。
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+            self?.pollReply()
+        }
+        log("网关启动")
+    }
+
+    deinit {
+        pollTimer?.invalidate()
+    }
+
+    // MARK: - 用户操作
+
+    /// 手动重新扫描/重连（界面按钮）。
+    func restartConnection() {
+        guard central.state == .poweredOn else {
+            log("蓝牙未开启，无法扫描")
+            return
+        }
+        if let peripheral, peripheral.state == .connected {
+            log("已连接，无需重连")
+            return
+        }
+        log("手动重新扫描")
+        startScan()
+        reconnectKnownPeripheralIfPossible()
+    }
+
+    /// 手动立即检查一次回复（界面按钮）。
+    func checkReplyNow() {
+        pollReply(force: true)
+    }
+
+    // MARK: - 日志
+
+    private static let logTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
+
+    /// 只在主队列调用（网络回调里先切回主队列）。
+    private func log(_ message: String) {
+        let line = "[\(Self.logTimeFormatter.string(from: Date()))] \(message)"
+        print(line)
+        logs.append(line)
+        if logs.count > 50 {
+            logs.removeFirst(logs.count - 50)
+        }
+    }
+
+    // MARK: - 扫描与重连
+
+    private func startScan() {
+        guard central.state == .poweredOn else { return }
+        if !(peripheral?.state == .connected) {
+            connectionStateText = "扫描手表中…"
+        }
+        central.scanForPeripherals(
+            withServices: [BLEProtocol.serviceUUID],
+            options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
+        )
+    }
+
+    /// 对已知外设发起 connect：iOS 的 pending connect 不会超时，
+    /// 手表回到信号范围内会自动连上并唤醒后台 App，比纯扫描更可靠。
+    /// 同时保留扫描，覆盖手表蓝牙地址变化导致 identifier 改变的情况。
+    private func reconnectKnownPeripheralIfPossible() {
+        guard central.state == .poweredOn else { return }
+        if let peripheral {
+            if peripheral.state == .disconnected {
+                log("重连已知手表…")
+                central.connect(peripheral, options: connectOptions)
+            }
+            return
+        }
+        guard let stored = UserDefaults.standard.string(forKey: knownPeripheralDefaultsKey),
+              let identifier = UUID(uuidString: stored) else {
+            return
+        }
+        let known = central.retrievePeripherals(withIdentifiers: [identifier])
+        if let restored = known.first {
+            peripheral = restored
+            restored.delegate = self
+            if restored.state == .connected {
+                handleConnected(restored)
+            } else if restored.state == .disconnected {
+                log("重连上次的手表…")
+                central.connect(restored, options: connectOptions)
+            }
+        }
+    }
+
+    private var connectOptions: [String: Any] {
+        [CBConnectPeripheralOptionNotifyOnDisconnectionKey: true]
+    }
+
+    private func handleConnected(_ peripheral: CBPeripheral) {
+        connectionStateText = "已连接，查找服务…"
+        peripheral.discoverServices([BLEProtocol.serviceUUID])
+    }
+
+    private func updateReadyState() {
+        let ready = peripheral?.state == .connected
+            && txCharacteristic?.isNotifying == true
+            && rxCharacteristic != nil
+        let wasConnected = isConnected
+        isConnected = ready
+        if ready {
+            connectionStateText = "已连接手表"
+            if !wasConnected {
+                log("手表连接就绪")
+                sendStatus("gateway ready")
+                pollReply()
+            }
+        }
+    }
+
+    // MARK: - 发送帧（手机 → 手表）
+
+    private func enqueueFrame(type: FrameType, payload: Data) {
+        let frame = BLEFrame(type: type, seq: nextSeq, payload: payload)
+        nextSeq = nextSeq &+ 1
+        writeQueue.append(frame.encoded())
+        processWriteQueue()
+    }
+
+    private func processWriteQueue() {
+        guard !isWriting,
+              let peripheral,
+              peripheral.state == .connected,
+              let rxCharacteristic,
+              !writeQueue.isEmpty else {
+            return
+        }
+        let data = writeQueue.removeFirst()
+        isWriting = true
+        peripheral.writeValue(data, for: rxCharacteristic, type: .withResponse)
+    }
+
+    private func sendStatus(_ text: String) {
+        for chunk in chunkedPayload(Data(text.utf8)) {
+            enqueueFrame(type: .status, payload: chunk)
+        }
+    }
+
+    /// 回复文字按 UTF-8 字节切分（可能切在多字节字符中间），
+    /// 手表端拼齐全部 replyTextChunk 后再按 UTF-8 解码。
+    /// replyEnd 的 payload 带 replyId，手表据此回 ack(type 6)。
+    private func sendReply(_ reply: ServerReply) {
+        pendingReplyId = reply.id
+        pendingReplySentAt = Date()
+        let chunks = chunkedPayload(Data(reply.text.utf8))
+        for chunk in chunks {
+            enqueueFrame(type: .replyTextChunk, payload: chunk)
+        }
+        enqueueFrame(type: .replyEnd, payload: Data(reply.id.utf8))
+        log("回复已发往手表（\(chunks.count) 帧，id=\(reply.id)）")
+    }
+
+    // MARK: - 接收帧（手表 → 手机）
+
+    private func handleFrame(_ frame: BLEFrame) {
+        switch frame.type {
+        case .voiceStart:
+            voiceBuffer = Data()
+            voiceFileName = frame.payloadString
+            isReceivingVoice = true
+            log("开始接收语音：\(voiceFileName.isEmpty ? "(无文件名)" : voiceFileName)")
+
+        case .voiceChunk:
+            if !isReceivingVoice {
+                // 没收到 voiceStart 也先收下，避免整段语音丢失。
+                isReceivingVoice = true
+                voiceBuffer = Data()
+                log("未收到 voiceStart，直接接收分片")
+            }
+            voiceBuffer.append(frame.payload)
+            if voiceBuffer.count > maxVoiceBytes {
+                log("语音超过 \(maxVoiceBytes / 1024 / 1024) MB 上限，丢弃")
+                voiceBuffer = Data()
+                isReceivingVoice = false
+            }
+
+        case .voiceEnd:
+            let data = voiceBuffer
+            let name = voiceFileName
+            voiceBuffer = Data()
+            voiceFileName = ""
+            isReceivingVoice = false
+            if data.isEmpty {
+                log("收到 voiceEnd 但语音为空，忽略")
+            } else {
+                log("语音接收完成：\(name) \(data.count) 字节，开始上传")
+                uploadVoice(data)
+            }
+
+        case .ack:
+            let replyId = frame.payloadString
+            log("手表 ack 回复 id=\(replyId)")
+            if replyId == pendingReplyId {
+                pendingReplyId = nil
+                pendingReplySentAt = nil
+            }
+            ackReplyOnServer(id: replyId)
+
+        case .ping:
+            // ping 同时是后台唤醒点：回 pong，并顺手拉一次回复。
+            sendStatus("pong")
+            pollReply()
+
+        case .status:
+            log("手表状态：\(frame.payloadString)")
+
+        case .replyTextChunk, .replyEnd:
+            log("收到意外的帧 type=\(frame.type.rawValue)（应为手机→手表方向），忽略")
+        }
+    }
+
+    // MARK: - 服务器转发
+
+    private func uploadVoice(_ data: Data) {
+        guard ServerClient.isConfigured else {
+            log("未设置服务器地址，语音未上传（\(data.count) 字节已丢弃）")
+            return
+        }
+        let baseURL = ServerClient.configuredBaseURL
+        let token = ServerClient.configuredToken
+        let backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "uploadVoice")
+        Task { [weak self] in
+            do {
+                try await ServerClient.uploadVoice(data, baseURL: baseURL, token: token)
+                await MainActor.run { [weak self] in
+                    self?.log("语音上传成功")
+                    // 回复可能需要生成时间：立即拉一次，5 秒后再拉一次，
+                    // 之后靠 15 秒定时器 / 手表 ping 继续拉。
+                    self?.pollReply()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+                        self?.pollReply()
+                    }
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.log("语音上传失败：\(error.localizedDescription)")
+                }
+            }
+            if backgroundTask != .invalid {
+                UIApplication.shared.endBackgroundTask(backgroundTask)
+            }
+        }
+    }
+
+    /// 拉取服务器回复并转发给手表。手表未连接时不拉取，
+    /// 回复留在服务器上，等连接就绪后自然会被拉到，不会丢。
+    private func pollReply(force: Bool = false) {
+        guard isConnected else {
+            if force { log("手表未连接，暂不拉取回复") }
+            return
+        }
+        guard !isPollingReply else { return }
+        guard ServerClient.isConfigured else {
+            if force || !didWarnNoServer {
+                log("未设置服务器地址，跳过回复拉取")
+                didWarnNoServer = true
+            }
+            return
+        }
+        didWarnNoServer = false
+        isPollingReply = true
+        let baseURL = ServerClient.configuredBaseURL
+        let token = ServerClient.configuredToken
+        let backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "pollReply")
+        Task { [weak self] in
+            var fetched: ServerReply?
+            var failure: Error?
+            do {
+                fetched = try await ServerClient.fetchReply(baseURL: baseURL, token: token)
+            } catch {
+                failure = error
+            }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isPollingReply = false
+                if let failure {
+                    self.log("拉取回复失败：\(failure.localizedDescription)")
+                } else if let reply = fetched {
+                    if reply.id == self.pendingReplyId,
+                       let sentAt = self.pendingReplySentAt,
+                       Date().timeIntervalSince(sentAt) < self.replyResendInterval {
+                        // 已发给手表、只是 ack 还没回来，避免重复发送。
+                        self.log("回复 id=\(reply.id) 已发送，等待手表 ack")
+                    } else {
+                        self.sendReply(reply)
+                    }
+                }
+            }
+            if backgroundTask != .invalid {
+                UIApplication.shared.endBackgroundTask(backgroundTask)
+            }
+        }
+    }
+
+    private func ackReplyOnServer(id: String) {
+        guard !id.isEmpty, ServerClient.isConfigured else { return }
+        let baseURL = ServerClient.configuredBaseURL
+        let token = ServerClient.configuredToken
+        let backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "ackReply")
+        Task { [weak self] in
+            do {
+                try await ServerClient.ackReply(id: id, baseURL: baseURL, token: token)
+                await MainActor.run { [weak self] in
+                    self?.log("已向服务器确认回复 id=\(id)")
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.log("向服务器 ack 失败：\(error.localizedDescription)")
+                }
+            }
+            if backgroundTask != .invalid {
+                UIApplication.shared.endBackgroundTask(backgroundTask)
+            }
+        }
+    }
+}
+
+// MARK: - CBCentralManagerDelegate
+
+extension GatewayManager: CBCentralManagerDelegate {
+
+    /// 状态恢复：App 被系统终止后因蓝牙事件在后台拉起时回调。
+    /// 恢复出的外设要重新设 delegate；已连接的直接走服务发现，
+    /// 未连接的重新发起 connect（pending connect 会等手表出现）。
+    func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        log("蓝牙状态恢复")
+        if let restored = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] {
+            for restoredPeripheral in restored {
+                restoredPeripheral.delegate = self
+                peripheral = restoredPeripheral
+                if restoredPeripheral.state == .connected {
+                    handleConnected(restoredPeripheral)
+                } else if restoredPeripheral.state == .disconnected {
+                    central.connect(restoredPeripheral, options: connectOptions)
+                }
+            }
+        }
+    }
+
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        switch central.state {
+        case .poweredOn:
+            log("蓝牙已开启")
+            reconnectKnownPeripheralIfPossible()
+            startScan()
+        case .poweredOff:
+            connectionStateText = "蓝牙已关闭"
+            isConnected = false
+            log("蓝牙已关闭")
+        case .unauthorized:
+            connectionStateText = "蓝牙权限未授权"
+            isConnected = false
+            log("蓝牙权限未授权，请到系统设置里允许")
+        case .unsupported:
+            connectionStateText = "此设备不支持蓝牙 LE"
+            log("此设备不支持蓝牙 LE")
+        case .resetting:
+            connectionStateText = "蓝牙重置中…"
+            log("蓝牙服务重置中")
+        case .unknown:
+            connectionStateText = "蓝牙状态未知…"
+        @unknown default:
+            connectionStateText = "蓝牙状态未知…"
+        }
+    }
+
+    func centralManager(
+        _ central: CBCentralManager,
+        didDiscover peripheral: CBPeripheral,
+        advertisementData: [String: Any],
+        rssi RSSI: NSNumber
+    ) {
+        // 已经在连接/已连接同一块手表时忽略重复发现（扫描与 pending connect 并行）。
+        if let current = self.peripheral,
+           current.identifier == peripheral.identifier,
+           current.state == .connecting || current.state == .connected {
+            return
+        }
+        log("发现手表：\(peripheral.name ?? "(无名)") RSSI=\(RSSI.intValue)")
+        // 换了新外设时，先取消旧的 pending connect。
+        if let current = self.peripheral, current.identifier != peripheral.identifier {
+            central.cancelPeripheralConnection(current)
+        }
+        central.stopScan()
+        self.peripheral = peripheral
+        peripheral.delegate = self
+        UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: knownPeripheralDefaultsKey)
+        connectionStateText = "连接手表中…"
+        central.connect(peripheral, options: connectOptions)
+    }
+
+    func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        log("已连接手表：\(peripheral.name ?? peripheral.identifier.uuidString)")
+        UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: knownPeripheralDefaultsKey)
+        handleConnected(peripheral)
+    }
+
+    func centralManager(
+        _ central: CBCentralManager,
+        didFailToConnect peripheral: CBPeripheral,
+        error: Error?
+    ) {
+        log("连接失败：\(error?.localizedDescription ?? "未知错误")，继续扫描/重连")
+        isConnected = false
+        connectionStateText = "连接失败，重试中…"
+        // 重新挂 pending connect 并继续扫描，哪个先成功用哪个。
+        central.connect(peripheral, options: connectOptions)
+        startScan()
+    }
+
+    func centralManager(
+        _ central: CBCentralManager,
+        didDisconnectPeripheral peripheral: CBPeripheral,
+        error: Error?
+    ) {
+        let reason = error?.localizedDescription ?? "正常断开"
+        log("手表已断开（\(reason)），自动重连中")
+        txCharacteristic = nil
+        rxCharacteristic = nil
+        writeQueue.removeAll()
+        isWriting = false
+        // 断线前排队的回复帧可能没送达，清掉发送时间，
+        // 重连后拉取到同一回复时会立即重发（手表按 replyId 去重）。
+        pendingReplySentAt = nil
+        isConnected = false
+        connectionStateText = "已断开，自动重连中…"
+        // pending connect 不超时，手表回来自动连；扫描作兜底。
+        central.connect(peripheral, options: connectOptions)
+        startScan()
+    }
+}
+
+// MARK: - CBPeripheralDelegate
+
+extension GatewayManager: CBPeripheralDelegate {
+
+    func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        if let error {
+            log("服务发现失败：\(error.localizedDescription)")
+            return
+        }
+        guard let service = peripheral.services?.first(where: { $0.uuid == BLEProtocol.serviceUUID }) else {
+            log("未找到 Lisa 服务（\(BLEProtocol.serviceUUID.uuidString)）")
+            return
+        }
+        peripheral.discoverCharacteristics(
+            [BLEProtocol.txCharacteristicUUID, BLEProtocol.rxCharacteristicUUID],
+            for: service
+        )
+    }
+
+    func peripheral(
+        _ peripheral: CBPeripheral,
+        didDiscoverCharacteristicsFor service: CBService,
+        error: Error?
+    ) {
+        if let error {
+            log("特征发现失败：\(error.localizedDescription)")
+            return
+        }
+        for characteristic in service.characteristics ?? [] {
+            switch characteristic.uuid {
+            case BLEProtocol.txCharacteristicUUID:
+                txCharacteristic = characteristic
+                peripheral.setNotifyValue(true, for: characteristic)
+            case BLEProtocol.rxCharacteristicUUID:
+                rxCharacteristic = characteristic
+            default:
+                break
+            }
+        }
+        if txCharacteristic == nil || rxCharacteristic == nil {
+            log("TX/RX 特征不完整（TX=\(txCharacteristic != nil)，RX=\(rxCharacteristic != nil)）")
+        }
+        updateReadyState()
+    }
+
+    func peripheral(
+        _ peripheral: CBPeripheral,
+        didUpdateNotificationStateFor characteristic: CBCharacteristic,
+        error: Error?
+    ) {
+        if let error {
+            log("订阅 notify 失败：\(error.localizedDescription)")
+        } else if characteristic.isNotifying {
+            log("已订阅手表 notify")
+            updateReadyState()
+        }
+    }
+
+    func peripheral(
+        _ peripheral: CBPeripheral,
+        didUpdateValueFor characteristic: CBCharacteristic,
+        error: Error?
+    ) {
+        if let error {
+            log("读取特征失败：\(error.localizedDescription)")
+            return
+        }
+        guard characteristic.uuid == BLEProtocol.txCharacteristicUUID,
+              let data = characteristic.value else {
+            return
+        }
+        guard let frame = BLEFrame.decode(data) else {
+            log("收到无法解析的帧（\(data.count) 字节），忽略")
+            return
+        }
+        handleFrame(frame)
+    }
+
+    func peripheral(
+        _ peripheral: CBPeripheral,
+        didWriteValueFor characteristic: CBCharacteristic,
+        error: Error?
+    ) {
+        isWriting = false
+        if let error {
+            log("写入手表失败：\(error.localizedDescription)")
+        }
+        processWriteQueue()
+    }
+}
