@@ -25,4 +25,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: lisa-watch-apk
-          path: watch/*.apk
+          path: watch/build/lisa-watch.apk
