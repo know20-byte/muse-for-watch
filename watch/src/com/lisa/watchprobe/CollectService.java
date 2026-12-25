@@ -267,8 +267,13 @@ public class CollectService extends Service {
         ble.start();
         // 语音：上传队列扫描 + 每 20 秒轮询回复（BLE 已连接时 pollReply 内部跳过 HTTP）
         handler.post(new Runnable() {
+            private int tick = 0;
             @Override public void run() {
                 if (ble != null) ble.ensureRunning();
+                // 每约 40 秒 ping 一次：给手机网关存活信号（它靠帧间隔判定
+                // 僵尸连接并主动重连），也顺带在后台唤醒网关拉回复。
+                // 此前 sendPing 从未被调用，网关注释里假设的 ping 并不存在。
+                if (ble != null && ble.isReady() && (++tick % 2 == 0)) ble.sendPing();
                 retryPendingAck();
                 uploadVoiceQueue();
                 pollReply();

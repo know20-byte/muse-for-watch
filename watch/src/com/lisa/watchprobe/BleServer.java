@@ -112,11 +112,17 @@ public class BleServer {
     private volatile long advertisingSinceMs = 0;
     private volatile long connectedSinceMs = 0;
     private static final long ADV_RESTART_MS = 120000;      // 未连接时每 2 分钟重启广播
-    private static final long NOTIFY_GRACE_MS = 30000;      // 连上 30 秒未订阅 notify 视为假连接
+    private static final long NOTIFY_GRACE_MS = 12000;      // 连上 12 秒未订阅 notify 视为假连接
+    // 进程重启后 iOS 还握着旧连接、不会重新订阅（2026-12-25 16:53 实测）：
+    // 单 cancelConnection 断不掉这条僵尸 ACL，必须 close GATT server 硬重置，
+    // iOS 才会收到 didDisconnect 并走 pending connect 重连。
     // GATT 卡死看门狗（2026-12-25 12:08 实测：连接就绪 queue=4 后写入超时，
     // 断开后服务消失、反复连不上，只能重启手表）
     private volatile long lastCallbackMs = 0;               // 任一 GATT 回调活动时间
     private volatile long lastHardResetMs = 0;
+    private int zombieHardResetCount = 0;   // 僵尸连接连续硬重置次数
+    private volatile long btCyclePendingSinceMs = 0; // 蓝牙开关循环进行中
+    private volatile long lastBtCycleMs = 0;
     private int notifyTimeoutStreak = 0;                    // 连续 notify 无回调次数
     private int shortConnStreak = 0;                        // 连续短连接（连上即断、未订阅）次数
     private static final long STUCK_MS = 25000;             // 就绪+有待发但无回调活动判定卡死
@@ -190,12 +196,21 @@ public class BleServer {
     public void ensureRunning() {
         if (!running) { start(); return; }
         if (adapter == null) return;
+        long now = System.currentTimeMillis();
         try {
-            if (!adapter.isEnabled()) return;
+            if (!adapter.isEnabled()) {
+                if (btCyclePendingSinceMs > 0 && now - btCyclePendingSinceMs > 4000) {
+                    Log.i(TAG, "bt cycle: re-enable bluetooth");
+                    btCyclePendingSinceMs = 0;
+                    try { adapter.enable(); } catch (Exception e) {
+                        Log.e(TAG, "bt enable fail: " + e);
+                    }
+                }
+                return;
+            }
         } catch (SecurityException e) {
             return;
         }
-        long now = System.currentTimeMillis();
         // 状态对账日志：黑屏连不上时靠它看清卡在哪一环
         Log.i(TAG, "ensureRunning adv=" + advertising
                 + " connected=" + (device != null)
@@ -218,16 +233,18 @@ public class BleServer {
         // 主动断开清状态并重新广播，让手机走完整重连流程。
         if (device != null && !notifyEnabled && connectedSinceMs > 0
                 && now - connectedSinceMs > NOTIFY_GRACE_MS) {
-            Log.e(TAG, "connected but notify not enabled >30s, reset connection");
-            BluetoothDevice stale = device;
-            device = null;
-            connectedSinceMs = 0;
-            if (gattServer != null) {
-                try { gattServer.cancelConnection(stale); } catch (Exception ignored) {}
+            Log.e(TAG, "connected but notify not enabled >12s (zombie ACL?)");
+            if (zombieHardResetCount >= 1
+                    && now - lastBtCycleMs > 600000) {
+                // 硬重置关 GATT server 也断不掉僵尸 ACL（2026-12-25 16:57 实测：
+                // 重开 server 立刻又报 connected、iOS 不重新订阅）。
+                // 最后手段：开关一次蓝牙，逼 iOS didDisconnect 后走 pending connect。
+                zombieHardResetCount = 0;
+                btCycle();
+            } else {
+                zombieHardResetCount++;
+                hardReset("notify not enabled (zombie connection)", 60000);
             }
-            failAllQueued("stale connection reset");
-            if (listener != null) listener.onBleReadyChanged(false);
-            openServerAndAdvertise();
             return;
         }
         if (gattServer == null || (device == null && !advertising)) {
@@ -238,18 +255,49 @@ public class BleServer {
         // 未连接时每 2 分钟 stop+start 一次（连接中不打断）。
         if (device == null && advertising && advertisingSinceMs > 0
                 && now - advertisingSinceMs > ADV_RESTART_MS) {
-            Log.i(TAG, "periodic advertising restart");
-            stopAdvertising();
-            startAdvertising();
+            // 广播 2 分钟没人连：可能 iOS 还握着僵尸连接以为已连接、根本不扫描。
+            // 只重启广播清不掉它，硬重置 GATT server 逼 iOS didDisconnect 后重连。
+            Log.i(TAG, "advertising unconnected >2min, hard reset server");
+            hardReset("advertising unconnected", ADV_RESTART_MS);
         }
     }
 
     // 硬重置：close 并重开 GATT server + 重新广播。用于蓝牙栈假死
     // （服务消失/回调停摆）自愈；节流避免循环重启耗电。
-    private void hardReset(String why) {
+    // 开关蓝牙清僵尸 ACL：disable 后由 ensureRunning/定时器在 4 秒后 enable，
+    // STATE_ON 回调再开 GATT server + 广播。10 分钟节流，避免反复开关耗电。
+    private void btCycle() {
+        long now = System.currentTimeMillis();
+        lastBtCycleMs = now;
+        btCyclePendingSinceMs = now;
+        Log.e(TAG, "bt cycle: disable bluetooth to drop zombie ACL");
+        stopAdvertising();
+        failAllQueued("bt cycle");
+        handler.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (btCyclePendingSinceMs > 0 && adapter != null && !adapter.isEnabled()) {
+                    Log.i(TAG, "bt cycle: re-enable bluetooth (timer)");
+                    btCyclePendingSinceMs = 0;
+                    try { adapter.enable(); } catch (Exception e) {
+                        Log.e(TAG, "bt enable fail: " + e);
+                    }
+                }
+            }
+        }, 4000);
+        try {
+            if (adapter != null) adapter.disable();
+        } catch (Exception e) {
+            Log.e(TAG, "bt disable fail: " + e);
+            btCyclePendingSinceMs = 0;
+        }
+    }
+
+    private void hardReset(String why) { hardReset(why, HARD_RESET_THROTTLE_MS); }
+
+    private void hardReset(String why, long throttleMs) {
         long now = System.currentTimeMillis();
         synchronized (this) {
-            if (now - lastHardResetMs < HARD_RESET_THROTTLE_MS) {
+            if (now - lastHardResetMs < throttleMs) {
                 Log.i(TAG, "hard reset throttled (" + why + ")");
                 return;
             }
@@ -419,7 +467,7 @@ public class BleServer {
                     .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
                     .setConnectable(true)
                     .setTimeout(0)
-                    .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
+                    .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
                     .build();
             // 只广播 service UUID，不带设备名（省电，也避免泄露手表蓝牙名）
             AdvertiseData data = new AdvertiseData.Builder()
@@ -893,6 +941,7 @@ public class BleServer {
             adoptDevice(dev);
             if (CCCD_UUID.equals(descriptor.getUuid()) && value != null && value.length >= 1) {
                 boolean enable = (value[0] & 0x01) != 0;
+                if (enable) zombieHardResetCount = 0;
                 boolean wasReady = isReady();
                 notifyEnabled = enable;
                 Log.i(TAG, "notify " + (enable ? "enabled" : "disabled"));

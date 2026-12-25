@@ -47,8 +47,14 @@ final class GatewayManager: NSObject, ObservableObject {
     /// 服务未找到时的重连退避：3 秒起指数退避、上限约 30 秒，连上重置。
     /// 实测息屏时手表 GATT 服务未起，立即重连会同秒紧循环刷日志且更连不上。
     private var reconnectBackoffAttempt = 0
-    private var reconnectBackoffTimer: Timer?
-    private var suppressImmediateReconnect = false
+    /// 退避截止时间。退避靠 CBConnectPeripheralOptionStartDelayKey 交给系统，
+    /// 不用 Timer：App 后台被挂起时 Timer 不触发，旧逻辑 suppress 掉立即重连
+    /// 后就再也没挂 pending connect，断了永远连不上（2026-12-25 实测复发）。
+    private var backoffUntil: Date?
+    /// 最近一次收到手表帧的时间。手表就绪后每约 40 秒 ping；
+    /// 长时间无帧 = 僵尸连接（手表进程重启后 iOS 还以为连着），主动断开重连。
+    private var lastFrameAt: Date?
+    private let livenessTimeout: TimeInterval = 100
 
     // MARK: - 语音接收
 
@@ -88,7 +94,14 @@ final class GatewayManager: NSObject, ObservableObject {
         )
         // 前台定时拉取回复；后台定时器会被系统挂起，见类注释。
         pollTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+            self?.checkLiveness()
             self?.pollReply()
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.foregroundReconcile()
         }
         log("网关启动")
     }
@@ -102,8 +115,7 @@ final class GatewayManager: NSObject, ObservableObject {
     /// 手动重新扫描/重连（界面按钮）。
     func restartConnection() {
         reconnectBackoffAttempt = 0
-        reconnectBackoffTimer?.invalidate()
-        suppressImmediateReconnect = false
+        backoffUntil = nil
         guard central.state == .poweredOn else {
             log("蓝牙未开启，无法扫描")
             return
@@ -191,7 +203,38 @@ final class GatewayManager: NSObject, ObservableObject {
     }
 
     private var connectOptions: [String: Any] {
-        [CBConnectPeripheralOptionNotifyOnDisconnectionKey: true]
+        var options: [String: Any] = [
+            CBConnectPeripheralOptionNotifyOnDisconnectionKey: true
+        ]
+        if let backoffUntil {
+            let delay = backoffUntil.timeIntervalSinceNow
+            if delay > 0 {
+                // 系统持有的延迟 pending connect：后台挂起也有效，
+                // 到期手表在广播就自动连上并唤醒 App。
+                options[CBConnectPeripheralOptionStartDelayKey] = delay
+            }
+        }
+        return options
+    }
+
+    /// 僵尸连接检测：isConnected 但手表长时间无帧（正常每约 40 秒 ping）。
+    private func checkLiveness() {
+        guard isConnected, let peripheral, peripheral.state == .connected,
+              let lastFrameAt,
+              Date().timeIntervalSince(lastFrameAt) > livenessTimeout else { return }
+        log("手表 \(Int(livenessTimeout)) 秒无帧，疑似僵尸连接，断开重连…")
+        forceReconnect(peripheral)
+    }
+
+    /// 回前台对账：连接已僵死就重连；已断开就确保 pending connect + 扫描挂着。
+    private func foregroundReconcile() {
+        guard central.state == .poweredOn else { return }
+        if isConnected {
+            checkLiveness()
+        } else if peripheral?.state != .connected && peripheral?.state != .connecting {
+            reconnectKnownPeripheralIfPossible()
+            startScan()
+        }
     }
 
     private func handleConnected(_ peripheral: CBPeripheral) {
@@ -228,24 +271,17 @@ final class GatewayManager: NSObject, ObservableObject {
         isConnected = false
         connectionStateText = "重新连接手表中…"
         if withBackoff {
-            // 退避：先断开，didDisconnectPeripheral 不立即重连，
-            // 等退避计时结束再挂 pending connect + 扫描，给手表服务自愈时间。
+            // 退避：didDisconnect 里照常挂 pending connect，但带系统级
+            // StartDelay，退避期间不真连；扫描发现也走同一 connectOptions。
             let delay = min(30.0, 3.0 * pow(2.0, Double(reconnectBackoffAttempt)))
             reconnectBackoffAttempt += 1
-            suppressImmediateReconnect = true
+            backoffUntil = Date().addingTimeInterval(delay)
             log("退避 \(Int(delay)) 秒后重连（第\(reconnectBackoffAttempt)次）")
-            reconnectBackoffTimer?.invalidate()
-            reconnectBackoffTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
-                guard let self else { return }
-                self.suppressImmediateReconnect = false
-                if peripheral.state == .disconnected {
-                    self.central.connect(peripheral, options: self.connectOptions)
-                }
-                self.startScan()
-            }
+        } else {
+            backoffUntil = nil
         }
         central.cancelPeripheralConnection(peripheral)
-        // 非退避路径：didDisconnectPeripheral 里会挂 pending connect + 扫描兜底
+        // didDisconnectPeripheral 里挂 pending connect（带退避延迟）+ 扫描兜底
     }
 
     private func updateReadyState() {
@@ -258,8 +294,8 @@ final class GatewayManager: NSObject, ObservableObject {
             discoveryWatchdog?.invalidate()
             discoveryRetries = 0
             reconnectBackoffAttempt = 0
-            reconnectBackoffTimer?.invalidate()
-            suppressImmediateReconnect = false
+            backoffUntil = nil
+            lastFrameAt = Date()
             connectionStateText = "已连接手表"
             if !wasConnected {
                 log("手表连接就绪")
@@ -323,6 +359,7 @@ final class GatewayManager: NSObject, ObservableObject {
     // MARK: - 接收帧（手表 → 手机）
 
     private func handleFrame(_ frame: BLEFrame) {
+        lastFrameAt = Date()
         switch frame.type {
         case .voiceStart:
             voiceBuffer = Data()
@@ -603,12 +640,9 @@ extension GatewayManager: CBCentralManagerDelegate {
         pendingReplySentAt = nil
         isConnected = false
         connectionStateText = "已断开，自动重连中…"
-        if suppressImmediateReconnect {
-            // 退避中：重连由 reconnectBackoffTimer 到期触发，这里不立即 connect，
-            // 否则服务未找到时会同秒紧循环。
-            return
-        }
-        // pending connect 不超时，手表回来自动连；扫描作兜底。
+        // 无条件挂 pending connect（退避时 connectOptions 带系统 StartDelay，
+        // 后台挂起也有效）+ 扫描兜底。绝不能在这里 return 等 Timer，
+        // 后台 Timer 不触发 = 断了永远连不上。
         central.connect(peripheral, options: connectOptions)
         startScan()
     }
