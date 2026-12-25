@@ -377,27 +377,28 @@ public class MainActivity extends Activity {
             drawBottomIcons(cv, w, h);
         }
 
-        // 底部三图标：电话 / 消息 / 麦克风（麦克风是核心，大一号高亮）
+        // 底部：麦克风居中大圆钮（用户反馈 v2.8 按钮太小不好按），
+        // 电话/消息缩小退到两侧。麦克风直径约屏宽 1/3，热区见 onTouch。
         private void drawBottomIcons(Canvas cv, float w, float h) {
-            float iy = h * 0.875f;
-            float[] xs = {w * 0.215f, w * 0.5f, w * 0.785f};
-            // 电话、消息：描边圆钮
+            float iy = h * 0.845f;
+            float[] xs = {w * 0.155f, w * 0.845f};
             for (int i = 0; i < 2; i++) {
                 p.setStyle(Paint.Style.FILL);
                 p.setColor(Color.argb(190, 26, 32, 48));
-                cv.drawCircle(xs[i], iy, w * 0.088f, p);
+                cv.drawCircle(xs[i], iy, w * 0.072f, p);
                 p.setStyle(Paint.Style.STROKE);
                 p.setStrokeWidth(w * 0.008f);
                 p.setColor(Color.argb(160, 148, 180, 220));
-                cv.drawCircle(xs[i], iy, w * 0.088f, p);
+                cv.drawCircle(xs[i], iy, w * 0.072f, p);
             }
             p.setStyle(Paint.Style.FILL);
-            drawPhoneIcon(cv, xs[0], iy, w * 0.048f);
-            drawChatIcon(cv, xs[1], iy, w * 0.05f);
-            // 麦克风：渐变大圆钮，录音时变红
-            float mr = w * (recording ? 0.118f : 0.108f);
+            drawPhoneIcon(cv, xs[0], iy, w * 0.04f);
+            drawChatIcon(cv, xs[1], iy, w * 0.042f);
+            // 麦克风：大圆钮，录音时变红并略放大
+            float mx = w * 0.5f;
+            float mr = w * (recording ? 0.175f : 0.165f);
             p.setShader(new android.graphics.RadialGradient(
-                    xs[2] - mr * 0.35f, iy - mr * 0.4f, mr * 1.6f,
+                    mx - mr * 0.35f, iy - mr * 0.4f, mr * 1.6f,
                     recording
                             ? new int[]{Color.rgb(255, 140, 90), Color.rgb(225, 45, 45),
                                     Color.rgb(140, 18, 30)}
@@ -405,22 +406,22 @@ public class MainActivity extends Activity {
                                     Color.rgb(67, 56, 202)},
                     new float[]{0f, 0.55f, 1f},
                     android.graphics.Shader.TileMode.CLAMP));
-            cv.drawCircle(xs[2], iy, mr, p);
+            cv.drawCircle(mx, iy, mr, p);
             p.setShader(null);
             p.setStyle(Paint.Style.STROKE);
-            p.setStrokeWidth(w * 0.009f);
+            p.setStrokeWidth(w * 0.01f);
             p.setColor(recording ? Color.argb(220, 255, 170, 150)
                     : Color.argb(200, 147, 197, 253));
-            cv.drawCircle(xs[2], iy, mr - w * 0.005f, p);
+            cv.drawCircle(mx, iy, mr - w * 0.005f, p);
             p.setStyle(Paint.Style.FILL);
-            drawMicIcon(cv, xs[2], iy, mr * 0.52f);
+            drawMicIcon(cv, mx, iy, mr * 0.52f);
             if (recording) {
                 p.setColor(Color.WHITE);
                 p.setTextAlign(Paint.Align.CENTER);
                 p.setFakeBoldText(true);
                 p.setTextSize(w * 0.062f);
                 p.setShadowLayer(6f, 0, 2f, Color.argb(180, 0, 0, 0));
-                cv.drawText(recSec + " 秒", xs[2], iy - mr - h * 0.022f, p);
+                cv.drawText(recSec + " 秒", mx, iy - mr - h * 0.022f, p);
                 p.clearShadowLayer();
                 p.setFakeBoldText(false);
             }
@@ -498,8 +499,10 @@ public class MainActivity extends Activity {
                     downX = x; downY = y;
                     if (avatar.isSpeaking() && x < w * 0.30f && y < h * 0.22f) {
                         zone = 4;
-                    } else if (y > h * 0.76f) {
-                        zone = x < w * 0.36f ? 1 : (x < w * 0.64f ? 2 : 3);
+                    } else if (y > h * 0.66f && x > w * 0.27f && x < w * 0.73f) {
+                        zone = 3; // 麦克风大热区：下半部中央，闭眼也能按中
+                    } else if (y > h * 0.74f) {
+                        zone = x < w * 0.5f ? 1 : 2;
                     } else {
                         zone = 0;
                     }
@@ -555,7 +558,7 @@ public class MainActivity extends Activity {
                         android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
                         android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
                         Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        statusLp.bottomMargin = (int) (screenH * 0.185f);
+        statusLp.bottomMargin = (int) (screenH * 0.235f);
         tvStatus.setLayoutParams(statusLp);
         root.addView(tvStatus);
 
