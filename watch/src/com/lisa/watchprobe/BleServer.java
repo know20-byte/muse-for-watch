@@ -108,6 +108,11 @@ public class BleServer {
     private volatile boolean notifyEnabled = false;
     private volatile int mtu = 23;
     private boolean receiverRegistered = false;
+    // 黑屏自愈/状态对账（2026-12-25 实测：黑屏连不上、两边状态不一致）
+    private volatile long advertisingSinceMs = 0;
+    private volatile long connectedSinceMs = 0;
+    private static final long ADV_RESTART_MS = 120000;      // 未连接时每 2 分钟重启广播
+    private static final long NOTIFY_GRACE_MS = 30000;      // 连上 30 秒未订阅 notify 视为假连接
 
     // ---- 发送队列（lock 保护）----
     private final Object lock = new Object();
@@ -172,7 +177,8 @@ public class BleServer {
         openServerAndAdvertise();
     }
 
-    // 看门狗入口：CollectService 每 20 秒调一次，蓝牙被关/广播失败/服务被系统回收后自愈
+    // 看门狗入口：CollectService 每 20 秒循环 + 25 秒 exact alarm 调一次，
+    // 蓝牙被关/广播失败/服务被系统回收后自愈，并做状态对账。
     public void ensureRunning() {
         if (!running) { start(); return; }
         if (adapter == null) return;
@@ -181,8 +187,38 @@ public class BleServer {
         } catch (SecurityException e) {
             return;
         }
+        long now = System.currentTimeMillis();
+        // 状态对账日志：黑屏连不上时靠它看清卡在哪一环
+        Log.i(TAG, "ensureRunning adv=" + advertising
+                + " connected=" + (device != null)
+                + " notify=" + notifyEnabled + " ready=" + isReady());
+        // 假连接：已连接但迟迟不订阅 notify（手机以为连上、手表发不了帧），
+        // 主动断开清状态并重新广播，让手机走完整重连流程。
+        if (device != null && !notifyEnabled && connectedSinceMs > 0
+                && now - connectedSinceMs > NOTIFY_GRACE_MS) {
+            Log.e(TAG, "connected but notify not enabled >30s, reset connection");
+            BluetoothDevice stale = device;
+            device = null;
+            connectedSinceMs = 0;
+            if (gattServer != null) {
+                try { gattServer.cancelConnection(stale); } catch (Exception ignored) {}
+            }
+            failAllQueued("stale connection reset");
+            if (listener != null) listener.onBleReadyChanged(false);
+            openServerAndAdvertise();
+            return;
+        }
         if (gattServer == null || (device == null && !advertising)) {
             openServerAndAdvertise();
+            return;
+        }
+        // 广播假死自愈：advertising 标志为 true 但系统可能已在黑屏时暂停广播，
+        // 未连接时每 2 分钟 stop+start 一次（连接中不打断）。
+        if (device == null && advertising && advertisingSinceMs > 0
+                && now - advertisingSinceMs > ADV_RESTART_MS) {
+            Log.i(TAG, "periodic advertising restart");
+            stopAdvertising();
+            startAdvertising();
         }
     }
 
@@ -213,17 +249,17 @@ public class BleServer {
                 }, 1000);
             } else if (state == BluetoothAdapter.STATE_OFF
                     || state == BluetoothAdapter.STATE_TURNING_OFF) {
-                boolean wasReady = isReady();
                 advertising = false;
                 device = null;
                 notifyEnabled = false;
+                connectedSinceMs = 0;
                 mtu = 23;
                 failAllQueued("bluetooth off");
                 if (gattServer != null) {
                     try { gattServer.close(); } catch (Exception ignored) {}
                     gattServer = null;
                 }
-                if (wasReady && listener != null) listener.onBleReadyChanged(false);
+                if (listener != null) listener.onBleReadyChanged(false);
             }
         }
     };
@@ -285,6 +321,7 @@ public class BleServer {
     private final AdvertiseCallback advertiseCallback = new AdvertiseCallback() {
         @Override public void onStartSuccess(AdvertiseSettings settingsInEffect) {
             advertising = true;
+            advertisingSinceMs = System.currentTimeMillis();
             Log.i(TAG, "advertising started");
         }
         @Override public void onStartFailure(int errorCode) {
@@ -308,8 +345,11 @@ public class BleServer {
                 Log.e(TAG, "no LE advertiser (peripheral mode unsupported?)");
                 return;
             }
+            // 未连接时低延迟广播：黑屏待机时手机扫描/连接窗口短，
+            // BALANCED 的广播间隔容易错过 iOS 后台扫描；连上即停广播，
+            // 低延迟的额外耗电只发生在未连接期间。
             AdvertiseSettings settings = new AdvertiseSettings.Builder()
-                    .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
+                    .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
                     .setConnectable(true)
                     .setTimeout(0)
                     .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
@@ -324,6 +364,7 @@ public class BleServer {
                     .setIncludeDeviceName(false)
                     .setIncludeTxPowerLevel(false)
                     .build();
+            advertisingSinceMs = System.currentTimeMillis();
             advertiser.startAdvertising(settings, data, scanResponse, advertiseCallback);
             Log.i(TAG, "advertising requested");
         } catch (Exception e) {
@@ -604,20 +645,25 @@ public class BleServer {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 device = dev;
                 notifyEnabled = false;
+                connectedSinceMs = System.currentTimeMillis();
                 mtu = 23;
                 lastRxSeq = -1;
                 synchronized (replyBuf) { replyBuf.reset(); }
                 stopAdvertising(); // 单连接：连上后停广播，断开再恢复
+                // 已连接但未订阅还不能发帧，UI 先按未就绪显示，避免状态不一致
+                if (listener != null) listener.onBleReadyChanged(false);
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                boolean wasReady = isReady();
                 device = null;
                 notifyEnabled = false;
+                connectedSinceMs = 0;
                 mtu = 23;
                 lastRxSeq = -1;
                 synchronized (replyBuf) { replyBuf.reset(); }
                 synchronized (preparedBuf) { preparedBuf.reset(); }
                 failAllQueued("disconnected");
-                if (wasReady && listener != null) listener.onBleReadyChanged(false);
+                // 无论之前是否 ready 都通知：服务层据此持连接 WakeLock 等重连，
+                // UI 状态也立刻刷新，不留 desync。
+                if (listener != null) listener.onBleReadyChanged(false);
                 // 断线自动重新广播，等手机重连
                 handler.postDelayed(new Runnable() {
                     @Override public void run() { startAdvertising(); }

@@ -55,6 +55,13 @@ public class CollectService extends Service {
     private PowerManager.WakeLock uploadWakeLock;
     private PowerManager.WakeLock replyWakeLock;
     private volatile String replyWakeLockForId = null;
+    // 连接窗口锁：黑屏待机时 CPU 睡眠会让 iOS 的扫描/连接/服务发现/订阅
+    // 半路停摆（2026-12-25 实测黑屏连不上、亮屏才连）。未就绪时由 25 秒
+    // alarm 每次持锁 30 秒给连接留窗口，断开后持锁 60 秒等重连；一旦
+    // ready 立即释放。手机长时间不在身边时降频（连续 20 个窗口未连上后
+    // 每 4 个 alarm 才持一次），避免无上限常持锁耗电。
+    private PowerManager.WakeLock connectWakeLock;
+    private int connectWindowMisses = 0;
 
     private synchronized PowerManager.WakeLock wakeLockFor(boolean upload) {
         PowerManager.WakeLock wl = upload ? uploadWakeLock : replyWakeLock;
@@ -82,6 +89,43 @@ public class CollectService extends Service {
     private void acquireReplyWakeLock(String replyId) {
         replyWakeLockForId = replyId;
         try { wakeLockFor(false).acquire(180000); } catch (Exception ignored) {}
+    }
+
+    private synchronized PowerManager.WakeLock connectWakeLock() {
+        if (connectWakeLock == null) {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            connectWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,
+                    "LisaWatch:connect");
+            connectWakeLock.setReferenceCounted(false);
+        }
+        return connectWakeLock;
+    }
+
+    private void acquireConnectWakeLock(long ms) {
+        try { connectWakeLock().acquire(ms); } catch (Exception ignored) {}
+    }
+
+    private void releaseConnectWakeLock() {
+        try {
+            PowerManager.WakeLock wl = connectWakeLock();
+            if (wl.isHeld()) wl.release();
+        } catch (Exception ignored) {}
+    }
+
+    // alarm 窗口：未就绪才持锁；长时间连不上降频，队列有积压时不降频
+    private void connectWindowOnAlarm() {
+        if (ble != null && ble.isReady()) {
+            connectWindowMisses = 0;
+            releaseConnectWakeLock();
+            return;
+        }
+        connectWindowMisses++;
+        boolean urgent = queuedVoiceCount() > 0 || pendingAckId != null;
+        if (!urgent && connectWindowMisses > 20 && (connectWindowMisses % 4) != 0) {
+            Log.i(TAG, "connect window skipped (backoff) misses=" + connectWindowMisses);
+            return;
+        }
+        acquireConnectWakeLock(30000);
     }
 
     // 只释放当前回复持有的锁，避免重复/空回复的 ack 误放正在朗读那条的锁
@@ -239,6 +283,15 @@ public class CollectService extends Service {
         @Override public void onBleReadyChanged(boolean ready) {
             bleReadyForUi = ready;
             Log.i(TAG, "ble ready=" + ready);
+            if (!ready) {
+                // 断开/连接中：持锁 60 秒并确保广播重启，给手机重连窗口，
+                // 黑屏时不让 CPU 在服务发现/订阅半路睡过去。
+                acquireConnectWakeLock(60000);
+                if (ble != null) ble.ensureRunning();
+                return;
+            }
+            connectWindowMisses = 0;
+            releaseConnectWakeLock();
             if (ready) {
                 // 连上先报状态，并补发断线期间欠的 ack；队列里积压的语音也立刻试发。
                 // 息屏重连时先持锁，补发/排空期间不让 CPU 再睡过去。
@@ -371,8 +424,10 @@ public class CollectService extends Service {
                 uploadVoiceQueue();
             } else if (ACTION_POLL_REPLY.equals(a)) {
                 schedulePollAlarm(this);
-                // 息屏自愈：exact alarm 把 CPU 拉起后先恢复广播/GATT 服务，
-                // 再补发队列语音与轮询回复，服务死了不用等用户打开 App。
+                // 息屏自愈：exact alarm 把 CPU 拉起后先持连接窗口锁 30 秒，
+                // 再恢复广播/GATT 服务，让 iOS 的连接/发现/订阅能在窗口内
+                // 完成；然后补发队列语音与轮询回复。
+                connectWindowOnAlarm();
                 if (ble != null) ble.ensureRunning();
                 retryPendingAck();
                 uploadVoiceQueue();
@@ -433,6 +488,15 @@ public class CollectService extends Service {
                         f.delete();
                         continue;
                     }
+                    if (!hasMoov(f)) {
+                        // 录音未正常收尾（无 moov/mdat 占位）的文件发过去也解不了，
+                        // 改名 .bad 隔离不再重试，避免坏文件堵队列/反复上传。
+                        File bad = new File(f.getParentFile(), f.getName() + ".bad");
+                        Log.e(TAG, "voice file missing moov, quarantine "
+                                + f.getName() + " bytes=" + f.length()
+                                + " renamed=" + f.renameTo(bad));
+                        continue;
+                    }
                     // BLE 已连接优先走蓝牙（省 WiFi/热点电）；失败回退 HTTP，
                     // 手机端收到半截语音因无 voiceEnd 应丢弃，不会与 HTTP 重复入库
                     boolean sent = false;
@@ -454,6 +518,48 @@ public class CollectService extends Service {
               }
             }
         }).start();
+    }
+
+    // m4a 顶层 box 解析：必须有 moov 且每个 box 大小不越界。
+    // 录音 finalize 前被上传/传输截断的文件没有 moov 或 mdat 大小是占位，
+    // 服务端 ffmpeg 打不开，上传前在此拦截。
+    public static boolean hasMoov(File f) {
+        java.io.RandomAccessFile raf = null;
+        try {
+            long len = f.length();
+            if (len < 16) return false;
+            raf = new java.io.RandomAccessFile(f, "r");
+            long off = 0;
+            boolean found = false;
+            byte[] hdr = new byte[8];
+            while (off + 8 <= len) {
+                raf.seek(off);
+                raf.readFully(hdr);
+                long size = ((hdr[0] & 0xFFL) << 24) | ((hdr[1] & 0xFFL) << 16)
+                        | ((hdr[2] & 0xFFL) << 8) | (hdr[3] & 0xFFL);
+                String type = new String(hdr, 4, 4, "US-ASCII");
+                long headerLen = 8;
+                if (size == 1) { // 64 位 largesize
+                    if (off + 16 > len) return false;
+                    byte[] ext = new byte[8];
+                    raf.readFully(ext);
+                    size = 0;
+                    for (int i = 0; i < 8; i++) size = (size << 8) | (ext[i] & 0xFFL);
+                    headerLen = 16;
+                } else if (size == 0) { // box 延伸到文件尾
+                    size = len - off;
+                }
+                if (size < headerLen || off + size > len) return false;
+                if ("moov".equals(type)) found = true;
+                off += size;
+            }
+            return found && off == len;
+        } catch (Exception e) {
+            Log.e(TAG, "hasMoov check fail " + f.getName() + ": " + e);
+            return false;
+        } finally {
+            if (raf != null) try { raf.close(); } catch (Exception ignored) {}
+        }
     }
 
     private boolean uploadOneVoice(File f) {
@@ -692,6 +798,7 @@ public class CollectService extends Service {
 
     @Override
     public void onDestroy() {
+        releaseConnectWakeLock();
         releaseUploadWakeLock();
         replyWakeLockForId = null;
         try {

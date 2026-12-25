@@ -451,8 +451,10 @@ public class MainActivity extends Activity {
     private void startRecord() {
         if (recorder != null) return;
         try {
+            // 临时名录制（.part 不进上传队列扫描），stop/release 收尾完成
+            // 并校验 moov 后才改名 .m4a 入队，防止 finalize 前被上传截断。
             recFile = new java.io.File(CollectService.voiceQueueDir(this),
-                    System.currentTimeMillis() + "-voice.m4a");
+                    System.currentTimeMillis() + "-voice.m4a.part");
             recorder = new android.media.MediaRecorder();
             recorder.setAudioSource(android.media.MediaRecorder.AudioSource.MIC);
             recorder.setOutputFormat(android.media.MediaRecorder.OutputFormat.MPEG_4);
@@ -471,6 +473,8 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             Log.e(TAG, "record start fail: " + e);
             tvStatus.setText("录音失败，检查麦克风权限");
+            if (recFile != null) recFile.delete();
+            recFile = null;
             recorder = null;
             autoMode = false;
         }
@@ -480,18 +484,38 @@ public class MainActivity extends Activity {
         if (recorder == null) return;
         ui.removeCallbacks(tick);
         btn.setRecording(false);
+        boolean ok = false;
         try {
-            recorder.stop();
-            Log.i(TAG, "record stop bytes=" + (recFile == null ? 0 : recFile.length()));
-            tvStatus.setText("已发送，Lisa 会回你");
+            recorder.stop(); // 同步收尾：写 moov 后才返回
+            ok = true;
         } catch (Exception e) {
             Log.e(TAG, "record stop fail: " + e);
-            if (recFile != null) recFile.delete();
-            tvStatus.setText("太短了，再说一次");
         } finally {
             try { recorder.release(); } catch (Exception ignored) {}
             recorder = null;
         }
+        // release 完成、文件落盘后再校验改名入队
+        if (ok && recFile != null && recFile.length() >= 1000
+                && CollectService.hasMoov(recFile)) {
+            String name = recFile.getName();
+            java.io.File queued = new java.io.File(recFile.getParentFile(),
+                    name.substring(0, name.length() - ".part".length()));
+            if (recFile.renameTo(queued)) {
+                Log.i(TAG, "record stop bytes=" + queued.length()
+                        + " queued=" + queued.getName());
+                tvStatus.setText("已发送，Lisa 会回你");
+            } else {
+                Log.e(TAG, "record rename fail " + name);
+                tvStatus.setText("发送失败，再说一次");
+            }
+        } else {
+            Log.e(TAG, "record invalid, delete "
+                    + (recFile == null ? "null" : recFile.getName()
+                    + " bytes=" + recFile.length()));
+            if (recFile != null) recFile.delete();
+            tvStatus.setText("太短了，再说一次");
+        }
+        recFile = null;
         startSvc(CollectService.ACTION_UPLOAD_VOICE);
     }
 
