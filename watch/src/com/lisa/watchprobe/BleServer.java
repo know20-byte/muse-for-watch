@@ -113,6 +113,14 @@ public class BleServer {
     private volatile long connectedSinceMs = 0;
     private static final long ADV_RESTART_MS = 120000;      // 未连接时每 2 分钟重启广播
     private static final long NOTIFY_GRACE_MS = 30000;      // 连上 30 秒未订阅 notify 视为假连接
+    // GATT 卡死看门狗（2026-12-25 12:08 实测：连接就绪 queue=4 后写入超时，
+    // 断开后服务消失、反复连不上，只能重启手表）
+    private volatile long lastCallbackMs = 0;               // 任一 GATT 回调活动时间
+    private volatile long lastHardResetMs = 0;
+    private int notifyTimeoutStreak = 0;                    // 连续 notify 无回调次数
+    private int shortConnStreak = 0;                        // 连续短连接（连上即断、未订阅）次数
+    private static final long STUCK_MS = 25000;             // 就绪+有待发但无回调活动判定卡死
+    private static final long HARD_RESET_THROTTLE_MS = 180000; // 硬重置节流 3 分钟
 
     // ---- 发送队列（lock 保护）----
     private final Object lock = new Object();
@@ -192,6 +200,20 @@ public class BleServer {
         Log.i(TAG, "ensureRunning adv=" + advertising
                 + " connected=" + (device != null)
                 + " notify=" + notifyEnabled + " ready=" + isReady());
+        // 卡死看门狗：已就绪且有待发帧，但 GATT 回调长时间无任何活动
+        // （notify 无回调/写无响应），判定蓝牙栈假死，硬重置 server。
+        if (isReady() && lastCallbackMs > 0 && now - lastCallbackMs > STUCK_MS) {
+            boolean pending;
+            synchronized (lock) {
+                pending = inFlight != null || !controlQueue.isEmpty() || !normalQueue.isEmpty();
+            }
+            if (pending) {
+                Log.e(TAG, "gatt stuck: ready+pending but no callback for "
+                        + (now - lastCallbackMs) + "ms, hard reset");
+                hardReset("stuck ready+pending");
+                return;
+            }
+        }
         // 假连接：已连接但迟迟不订阅 notify（手机以为连上、手表发不了帧），
         // 主动断开清状态并重新广播，让手机走完整重连流程。
         if (device != null && !notifyEnabled && connectedSinceMs > 0
@@ -220,6 +242,47 @@ public class BleServer {
             stopAdvertising();
             startAdvertising();
         }
+    }
+
+    // 硬重置：close 并重开 GATT server + 重新广播。用于蓝牙栈假死
+    // （服务消失/回调停摆）自愈；节流避免循环重启耗电。
+    private void hardReset(String why) {
+        long now = System.currentTimeMillis();
+        synchronized (this) {
+            if (now - lastHardResetMs < HARD_RESET_THROTTLE_MS) {
+                Log.i(TAG, "hard reset throttled (" + why + ")");
+                return;
+            }
+            lastHardResetMs = now;
+        }
+        Log.e(TAG, "hard reset gatt server: " + why);
+        stopAdvertising();
+        BluetoothDevice dev = device;
+        device = null;
+        notifyEnabled = false;
+        connectedSinceMs = 0;
+        mtu = 23;
+        notifyTimeoutStreak = 0;
+        shortConnStreak = 0;
+        failAllQueued("hard reset " + why);
+        synchronized (this) {
+            if (gattServer != null) {
+                if (dev != null) {
+                    try { gattServer.cancelConnection(dev); } catch (Exception ignored) {}
+                }
+                try { gattServer.close(); } catch (Exception ignored) {}
+                gattServer = null;
+            }
+        }
+        if (listener != null) {
+            handler.post(new Runnable() {
+                @Override public void run() { listener.onBleReadyChanged(false); }
+            });
+        }
+        // 等栈释放旧 server 再重开，避免 addService 冲突
+        handler.postDelayed(new Runnable() {
+            @Override public void run() { openServerAndAdvertise(); }
+        }, 1000);
     }
 
     public synchronized void stop() {
@@ -462,6 +525,11 @@ public class BleServer {
                                 + (sent.data[0] & 0xFF));
                         inFlight = null;
                         failFrameLocked(sent);
+                        if (++notifyTimeoutStreak >= 3) {
+                            notifyTimeoutStreak = 0;
+                            hardReset("notify timeout x3");
+                            return;
+                        }
                     } else {
                         return;
                     }
@@ -657,6 +725,7 @@ public class BleServer {
     private final BluetoothGattServerCallback gattCallback = new BluetoothGattServerCallback() {
         @Override
         public void onConnectionStateChange(BluetoothDevice dev, int status, int newState) {
+            lastCallbackMs = System.currentTimeMillis();
             Log.i(TAG, "connection state=" + newState + " status=" + status);
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 device = dev;
@@ -667,8 +736,23 @@ public class BleServer {
                 synchronized (replyBuf) { replyBuf.reset(); }
                 stopAdvertising(); // 单连接：连上后停广播，断开再恢复
                 // 已连接但未订阅还不能发帧，UI 先按未就绪显示，避免状态不一致
-                if (listener != null) listener.onBleReadyChanged(false);
+                postReadyChanged(false);
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                // 短连接连击：连上几秒就断且从未订阅 = 手机找不到服务，
+                // 多半 GATT 数据库假死，硬重置重开 server。
+                boolean shortConn = connectedSinceMs > 0
+                        && System.currentTimeMillis() - connectedSinceMs < 10000
+                        && !notifyEnabled;
+                if (shortConn && ++shortConnStreak >= 3) {
+                    shortConnStreak = 0;
+                    device = null;
+                    notifyEnabled = false;
+                    connectedSinceMs = 0;
+                    failAllQueued("short conn streak");
+                    hardReset("short conn x3 (service missing?)");
+                    return;
+                }
+                if (!shortConn) shortConnStreak = 0;
                 device = null;
                 notifyEnabled = false;
                 connectedSinceMs = 0;
@@ -679,7 +763,7 @@ public class BleServer {
                 failAllQueued("disconnected");
                 // 无论之前是否 ready 都通知：服务层据此持连接 WakeLock 等重连，
                 // UI 状态也立刻刷新，不留 desync。
-                if (listener != null) listener.onBleReadyChanged(false);
+                postReadyChanged(false);
                 // 断线自动重新广播，等手机重连
                 handler.postDelayed(new Runnable() {
                     @Override public void run() { startAdvertising(); }
@@ -695,6 +779,7 @@ public class BleServer {
 
         @Override
         public void onMtuChanged(BluetoothDevice dev, int newMtu) {
+            lastCallbackMs = System.currentTimeMillis();
             adoptDevice(dev);
             mtu = newMtu;
             Log.i(TAG, "mtu=" + newMtu);
@@ -702,6 +787,8 @@ public class BleServer {
 
         @Override
         public void onNotificationSent(BluetoothDevice dev, int status) {
+            lastCallbackMs = System.currentTimeMillis();
+            if (status == BluetoothGatt.GATT_SUCCESS) notifyTimeoutStreak = 0;
             Frame done;
             synchronized (lock) {
                 done = inFlight;
@@ -720,7 +807,10 @@ public class BleServer {
             }
             if (done != null && done.ackId != null
                     && status == BluetoothGatt.GATT_SUCCESS && listener != null) {
-                listener.onBleAckSent(done.ackId);
+                final String ackId = done.ackId;
+                handler.post(new Runnable() {
+                    @Override public void run() { listener.onBleAckSent(ackId); }
+                });
             }
             pump();
         }
@@ -728,6 +818,7 @@ public class BleServer {
         @Override
         public void onCharacteristicReadRequest(BluetoothDevice dev, int requestId,
                                                 int offset, BluetoothGattCharacteristic ch) {
+            lastCallbackMs = System.currentTimeMillis();
             // TX 只作 notify，读返回空
             respond(dev, requestId, BluetoothGatt.GATT_SUCCESS, offset, new byte[0]);
         }
@@ -737,6 +828,8 @@ public class BleServer {
                                                  BluetoothGattCharacteristic ch,
                                                  boolean preparedWrite, boolean responseNeeded,
                                                  int offset, byte[] value) {
+            lastCallbackMs = System.currentTimeMillis();
+            lastCallbackMs = System.currentTimeMillis();
             adoptDevice(dev);
             if (!RX_UUID.equals(ch.getUuid())) {
                 if (responseNeeded) {
@@ -752,30 +845,40 @@ public class BleServer {
                 if (responseNeeded) respond(dev, requestId, BluetoothGatt.GATT_SUCCESS, offset, value);
                 return;
             }
-            boolean ok = value != null && handleRx(value);
+            // 先回响应再异步处理：回调线程同步做历史存储/TTS/上传触发
+            // 一旦阻塞，手机端写超时并断开（2026-12-25 实测）。
             if (responseNeeded) {
-                respond(dev, requestId,
-                        ok ? BluetoothGatt.GATT_SUCCESS : BluetoothGatt.GATT_FAILURE,
-                        offset, null);
+                respond(dev, requestId, BluetoothGatt.GATT_SUCCESS, offset, null);
+            }
+            if (value != null) {
+                final byte[] copy = value.clone();
+                handler.post(new Runnable() {
+                    @Override public void run() { handleRx(copy); }
+                });
             }
         }
 
         @Override
         public void onExecuteWrite(BluetoothDevice dev, int requestId, boolean execute) {
+            lastCallbackMs = System.currentTimeMillis();
             byte[] all;
             synchronized (preparedBuf) {
                 all = preparedBuf.toByteArray();
                 preparedBuf.reset();
             }
-            boolean ok = true;
-            if (execute && all.length > 0) ok = handleRx(all);
-            respond(dev, requestId,
-                    ok ? BluetoothGatt.GATT_SUCCESS : BluetoothGatt.GATT_FAILURE, 0, null);
+            respond(dev, requestId, BluetoothGatt.GATT_SUCCESS, 0, null);
+            if (execute && all.length > 0) {
+                final byte[] copy = all;
+                handler.post(new Runnable() {
+                    @Override public void run() { handleRx(copy); }
+                });
+            }
         }
 
         @Override
         public void onDescriptorReadRequest(BluetoothDevice dev, int requestId, int offset,
                                             BluetoothGattDescriptor descriptor) {
+            lastCallbackMs = System.currentTimeMillis();
             byte[] v = notifyEnabled
                     ? BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
                     : BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE;
@@ -797,9 +900,7 @@ public class BleServer {
                     respond(dev, requestId, BluetoothGatt.GATT_SUCCESS, offset, value);
                 }
                 boolean nowReady = isReady();
-                if (listener != null && nowReady != wasReady) {
-                    listener.onBleReadyChanged(nowReady);
-                }
+                if (nowReady != wasReady) postReadyChanged(nowReady);
                 if (enable) pump();
                 return;
             }
@@ -808,6 +909,14 @@ public class BleServer {
             }
         }
     };
+
+    // listener 回调一律投递主线程：GATT 回调线程不做任何重活
+    private void postReadyChanged(final boolean ready) {
+        if (listener == null) return;
+        handler.post(new Runnable() {
+            @Override public void run() { listener.onBleReadyChanged(ready); }
+        });
+    }
 
     private void respond(BluetoothDevice dev, int requestId, int status, int offset, byte[] value) {
         BluetoothGattServer server = gattServer;
