@@ -338,11 +338,15 @@ public class BleServer {
 
     private synchronized void startAdvertising() {
         if (!running || advertising || device != null || adapter == null) return;
+        // 乐观置位防并发重复请求（onStartSuccess 前 advertising 仍为 false，
+        // 双请求会报 ADVERTISE_FAILED_ALREADY_STARTED）；失败回调里清掉。
+        advertising = true;
         try {
-            if (!adapter.isEnabled()) return;
+            if (!adapter.isEnabled()) { advertising = false; return; }
             advertiser = adapter.getBluetoothLeAdvertiser();
             if (advertiser == null) {
                 Log.e(TAG, "no LE advertiser (peripheral mode unsupported?)");
+                advertising = false;
                 return;
             }
             // 未连接时低延迟广播：黑屏待机时手机扫描/连接窗口短，
@@ -636,6 +640,18 @@ public class BleServer {
         }
     }
 
+    // 连接认领：进程重启/假连接重置后，系统可能保留旧连接直接送来写/订阅
+    // 回调而不再发 STATE_CONNECTED（2026-12-25 实测 notify 已订阅但
+    // device=null、ready 永远 false）。收到任一 GATT 回调即认领该设备。
+    private void adoptDevice(BluetoothDevice dev) {
+        if (dev != null && device == null) {
+            device = dev;
+            connectedSinceMs = System.currentTimeMillis();
+            Log.i(TAG, "adopted connection from gatt callback");
+            stopAdvertising();
+        }
+    }
+
     // ---------------------------------------------------------------- GATT 回调
 
     private final BluetoothGattServerCallback gattCallback = new BluetoothGattServerCallback() {
@@ -679,6 +695,7 @@ public class BleServer {
 
         @Override
         public void onMtuChanged(BluetoothDevice dev, int newMtu) {
+            adoptDevice(dev);
             mtu = newMtu;
             Log.i(TAG, "mtu=" + newMtu);
         }
@@ -720,6 +737,7 @@ public class BleServer {
                                                  BluetoothGattCharacteristic ch,
                                                  boolean preparedWrite, boolean responseNeeded,
                                                  int offset, byte[] value) {
+            adoptDevice(dev);
             if (!RX_UUID.equals(ch.getUuid())) {
                 if (responseNeeded) {
                     respond(dev, requestId, BluetoothGatt.GATT_WRITE_NOT_PERMITTED, offset, null);
@@ -769,6 +787,7 @@ public class BleServer {
                                              BluetoothGattDescriptor descriptor,
                                              boolean preparedWrite, boolean responseNeeded,
                                              int offset, byte[] value) {
+            adoptDevice(dev);
             if (CCCD_UUID.equals(descriptor.getUuid()) && value != null && value.length >= 1) {
                 boolean enable = (value[0] & 0x01) != 0;
                 boolean wasReady = isReady();
