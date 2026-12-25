@@ -6,6 +6,7 @@ import android.content.Intent;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -18,12 +19,14 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
-// Lisa手表界面：第一页圆形按住说话按钮 + 状态胶囊，左滑第二页消息历史卡片。
-// 通用安卓手表（API 27+ 标准 Android），按圆屏适配：内容留安全边距避开圆角裁切。
-// 回复接收/朗读由 CollectService 负责，本界面只管录音与历史展示。
+// Lisa手表界面 v2.8：第一页全屏头像（模仿官方 Muse 手表界面：大头像、右上角时间、
+// 底部电话/消息/麦克风三图标），头像动画移植自 kwindla/meta-muse-realtime-embedded-demo
+// 的 DevilFace/DevilAnimation 思路（待机眨眼+张望、说话嘴随音量、朗读可点 X 打断）。
+// 交互不变：按住麦克风说话、左滑（或点消息图标）看历史。回复接收/朗读由
+// CollectService 负责，本界面只管录音、头像动画与历史展示。
 public class MainActivity extends Activity {
     private static final String TAG = "LisaWatch";
-    private CircleButton btn;
+    private AvatarView avatar;
     private TextView tvStatus;
     private LinearLayout historyList;
     private LinearLayout dots;
@@ -32,123 +35,441 @@ public class MainActivity extends Activity {
     private android.media.MediaRecorder recorder;
     private java.io.File recFile;
     private long recStartMs;
+    private int recMaxAmp;
+    private boolean silenceHintShown;
     private final Handler ui = new Handler();
-    private boolean autoMode; // 按键唤起自动录音：点按钮结束发送
+    private boolean autoMode; // 按键唤起自动录音：点麦克风结束发送
     private boolean clearArmed; // 清空历史两段确认：第一次点变“确认清空？”
 
+    // 录音/朗读状态轮询：振幅喂给头像嘴型，静音超 2 秒轻提示（不自动结束）
     private final Runnable tick = new Runnable() {
         @Override public void run() {
             if (recorder != null) {
-                btn.setRecSeconds((System.currentTimeMillis() - recStartMs) / 1000);
-                ui.postDelayed(this, 250);
+                int amp = 0;
+                try { amp = recorder.getMaxAmplitude(); } catch (Exception ignored) {}
+                if (amp > recMaxAmp) recMaxAmp = amp;
+                // 振幅 0..32767，对数归一化到 0..1 驱动嘴型/波纹
+                float level = amp <= 0 ? 0f
+                        : Math.min(1f, (float) (Math.log10(amp + 1) / 4.5));
+                avatar.setRecLevel(level,
+                        (System.currentTimeMillis() - recStartMs) / 1000);
+                if (!silenceHintShown
+                        && System.currentTimeMillis() - recStartMs > 2000
+                        && recMaxAmp < 600) {
+                    silenceHintShown = true;
+                    tvStatus.setText("没听到声音，靠近一点说");
+                }
             }
+            avatar.setSpeaking(CollectService.playingReply);
+            ui.postDelayed(this, 100);
         }
     };
 
-    // 圆形按钮：深色底上的一颗渐变球——常态靛蓝→青渐变 + 高光 + 描边光环，
-    // 按下/录音时变红橙渐变、放大并扩散波纹，秒数显示在麦克风下方。
-    private class CircleButton extends View {
+    // 全屏头像：代码绘制的可爱脸 + 小西装（呼应参考图），不使用真人照片。
+    // 动画节奏借鉴 demo：眨眼间隔 3~6 秒、闭眼 180ms、随机张望 300~500ms、
+    // 嘴型分 5 档带迟滞防抖；息屏/后台由 Activity onPause 停掉动画省电。
+    private class AvatarView extends View {
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final java.util.Random rnd = new java.util.Random();
         boolean recording;
+        private boolean speaking;
+        private float level;        // 录音音量 0..1（平滑后）
+        private float envelope;     // 嘴型包络（demo 的 envelope 思路）
         private long recSec;
-        private float ripple;
+        private int mouth;          // 0 微笑，1..4 张嘴档位
+        private float eyeOpen = 1f; // 1 睁眼，0 闭眼
+        private float glanceX;      // 眼珠横向偏移 -1..1
+        private long nextBlinkAt;
+        private long blinkStartAt;
+        private long nextGlanceAt;
+        private long glanceEndAt;
+        private float glanceTarget;
+        private boolean animRunning;
+        private long speakStartAt;
 
-        CircleButton(Context c) { super(c); }
+        AvatarView(Context c) {
+            super(c);
+            long now = System.currentTimeMillis();
+            nextBlinkAt = now + 3000 + rnd.nextInt(3000);
+            nextGlanceAt = now + 2000 + rnd.nextInt(3000);
+        }
 
         void setRecording(boolean r) {
             recording = r;
             recSec = 0;
-            ripple = 0;
+            level = 0;
+            envelope = 0;
+            mouth = 0;
             invalidate();
-            if (r) post(rippleRun);
         }
 
-        void setRecSeconds(long s) {
-            if (s != recSec) { recSec = s; invalidate(); }
+        void setRecLevel(float lv, long sec) {
+            level += (lv - level) * (lv > level ? 0.6f : 0.35f);
+            recSec = sec;
         }
 
-        private final Runnable rippleRun = new Runnable() {
+        void setSpeaking(boolean s) {
+            if (s && !speaking) speakStartAt = System.currentTimeMillis();
+            speaking = s;
+        }
+
+        boolean isSpeaking() { return speaking; }
+
+        void startAnim() {
+            if (animRunning) return;
+            animRunning = true;
+            post(animRun);
+        }
+
+        void stopAnim() {
+            animRunning = false;
+            removeCallbacks(animRun);
+        }
+
+        private final Runnable animRun = new Runnable() {
             @Override public void run() {
-                if (!recording) return;
-                ripple += 0.035f;
-                if (ripple > 1f) ripple = 0f;
+                if (!animRunning) return;
+                stepAnimation(System.currentTimeMillis());
                 invalidate();
-                postDelayed(this, 50);
+                // 录音/朗读时 80ms 一帧跟嘴型，待机 150ms 足够眨眼
+                postDelayed(this, (recording || speaking) ? 80 : 150);
             }
         };
 
+        private void stepAnimation(long now) {
+            // 嘴型：录音用真实振幅包络，朗读用合成包络（TTS 拿不到 RMS）
+            float target = 0f;
+            if (recording) {
+                target = level;
+            } else if (speaking) {
+                double t = (now - speakStartAt) / 1000.0;
+                target = (float) Math.max(0, Math.min(1,
+                        0.45 + 0.35 * Math.sin(t * 11.0)
+                                + 0.25 * Math.sin(t * 23.7 + 1.3)));
+                if (rnd.nextInt(12) == 0) target *= 0.25f; // 偶尔停顿像换气
+            }
+            envelope += (target - envelope) * (target > envelope ? 0.6f : 0.35f);
+            float[] limits = {0.08f, 0.28f, 0.5f, 0.72f};
+            int m = 0;
+            while (m < limits.length && envelope >= limits[m]) m++;
+            // 边界迟滞防抖（demo 同款）
+            if (mouth == 0 || (m > mouth && envelope > limits[m - 1] + 0.04f)
+                    || (m < mouth && envelope < limits[m] - 0.04f)) {
+                mouth = m;
+            }
+
+            // 眨眼：3~6 秒一次，180ms 闭合过程；说话/录音时眼睛睁大不眨
+            if (recording || speaking) {
+                eyeOpen = 1f;
+                blinkStartAt = 0;
+                nextBlinkAt = now + 3000 + rnd.nextInt(3000);
+                glanceX += (0 - glanceX) * 0.3f;
+                return;
+            }
+            if (blinkStartAt == 0 && now >= nextBlinkAt) blinkStartAt = now;
+            if (blinkStartAt != 0) {
+                long age = now - blinkStartAt;
+                if (age < 60) eyeOpen = 0.45f;
+                else if (age < 120) eyeOpen = 0.05f;
+                else if (age < 180) eyeOpen = 0.45f;
+                else {
+                    eyeOpen = 1f;
+                    blinkStartAt = 0;
+                    nextBlinkAt = now + 3000 + rnd.nextInt(3000);
+                }
+            } else {
+                eyeOpen = 1f;
+            }
+            // 张望：2~5 秒一次，瞥向一侧 300~500ms
+            if (now >= nextGlanceAt) {
+                glanceTarget = rnd.nextBoolean() ? 1f : -1f;
+                glanceEndAt = now + 300 + rnd.nextInt(200);
+                nextGlanceAt = now + 2000 + rnd.nextInt(3000);
+            }
+            float want = now < glanceEndAt ? glanceTarget : 0f;
+            glanceX += (want - glanceX) * 0.35f;
+        }
+
         @Override
         protected void onDraw(Canvas cv) {
-            float cx = getWidth() / 2f, cy = getHeight() / 2f;
-            float base = Math.min(getWidth(), getHeight()) / 2f;
-            float r = base * (recording ? 0.84f : 0.78f);
+            float w = getWidth(), h = getHeight();
+            float cx = w / 2f;
+            // 深色背景（径向微亮）
+            p.setShader(new android.graphics.RadialGradient(cx, h * 0.42f, w * 0.85f,
+                    new int[]{Color.rgb(23, 30, 52), Color.rgb(3, 5, 10)},
+                    null, android.graphics.Shader.TileMode.CLAMP));
+            p.setStyle(Paint.Style.FILL);
+            cv.drawRect(0, 0, w, h, p);
+            p.setShader(null);
 
-            // 录音波纹：两圈错相位扩散
+            // 录音波纹：随音量扩散的红圈
+            float headCx = cx, headCy = h * 0.40f;
+            float headRx = w * 0.335f, headRy = h * 0.315f;
             if (recording) {
+                p.setStyle(Paint.Style.STROKE);
                 for (int i = 0; i < 2; i++) {
-                    float ph = (ripple + i * 0.5f) % 1f;
-                    p.setShader(null);
-                    p.setStyle(Paint.Style.STROKE);
-                    p.setStrokeWidth(base * 0.035f);
-                    p.setColor(Color.argb((int) (150 * (1 - ph)), 255, 90, 70));
-                    cv.drawCircle(cx, cy, r + (base - r) * ph, p);
+                    float ph = ((System.currentTimeMillis() / 900f) + i * 0.5f) % 1f;
+                    p.setStrokeWidth(w * 0.012f);
+                    p.setColor(Color.argb((int) (170 * (1 - ph)), 255, 90, 70));
+                    float rr = headRx * (1.06f + ph * (0.16f + level * 0.22f));
+                    cv.drawOval(headCx - rr, headCy - rr * 0.94f,
+                            headCx + rr, headCy + rr * 0.94f, p);
                 }
             }
 
-            // 投影
-            p.setShader(null);
+            // 小西装身体（底部，衬托三图标）
+            float bodyTop = h * 0.665f;
             p.setStyle(Paint.Style.FILL);
-            p.setColor(Color.argb(140, 0, 0, 0));
-            cv.drawCircle(cx, cy + base * 0.05f, r, p);
+            p.setColor(Color.rgb(24, 27, 36));
+            Path body = new Path();
+            body.moveTo(cx - w * 0.40f, h);
+            body.lineTo(cx - w * 0.335f, bodyTop);
+            body.quadTo(cx, bodyTop - h * 0.045f, cx + w * 0.335f, bodyTop);
+            body.lineTo(cx + w * 0.40f, h);
+            body.close();
+            cv.drawPath(body, p);
+            // 白衬衫 + 红领带
+            p.setColor(Color.rgb(240, 242, 245));
+            Path shirt = new Path();
+            shirt.moveTo(cx - w * 0.085f, bodyTop - h * 0.01f);
+            shirt.lineTo(cx + w * 0.085f, bodyTop - h * 0.01f);
+            shirt.lineTo(cx, bodyTop + h * 0.16f);
+            shirt.close();
+            cv.drawPath(shirt, p);
+            p.setColor(Color.rgb(185, 28, 40));
+            Path tie = new Path();
+            tie.moveTo(cx - w * 0.026f, bodyTop);
+            tie.lineTo(cx + w * 0.026f, bodyTop);
+            tie.lineTo(cx + w * 0.016f, bodyTop + h * 0.115f);
+            tie.lineTo(cx, bodyTop + h * 0.145f);
+            tie.lineTo(cx - w * 0.016f, bodyTop + h * 0.115f);
+            tie.close();
+            cv.drawPath(tie, p);
 
-            // 球体径向渐变（高光偏左上）
-            int[] colors = recording
-                    ? new int[]{Color.rgb(255, 140, 90), Color.rgb(225, 45, 45), Color.rgb(140, 18, 30)}
-                    : new int[]{Color.rgb(94, 234, 212), Color.rgb(56, 130, 246), Color.rgb(67, 56, 202)};
+            // 耳朵
+            p.setColor(Color.rgb(250, 205, 180));
+            cv.drawCircle(headCx - headRx * 0.98f, headCy + headRy * 0.05f,
+                    headRx * 0.16f, p);
+            cv.drawCircle(headCx + headRx * 0.98f, headCy + headRy * 0.05f,
+                    headRx * 0.16f, p);
+            // 头（径向渐变，高光偏左上）
             p.setShader(new android.graphics.RadialGradient(
-                    cx - r * 0.35f, cy - r * 0.4f, r * 1.55f,
-                    colors, new float[]{0f, 0.55f, 1f},
+                    headCx - headRx * 0.35f, headCy - headRy * 0.45f, headRx * 1.7f,
+                    new int[]{Color.rgb(255, 226, 205), Color.rgb(252, 205, 178),
+                            Color.rgb(240, 178, 148)},
+                    new float[]{0f, 0.6f, 1f},
                     android.graphics.Shader.TileMode.CLAMP));
-            cv.drawCircle(cx, cy, r, p);
+            cv.drawOval(headCx - headRx, headCy - headRy,
+                    headCx + headRx, headCy + headRy, p);
             p.setShader(null);
-
-            // 外描边光环 + 内细描边
+            // 头发：顶部一层弧 + 小呆毛
+            p.setColor(Color.rgb(52, 42, 38));
+            Path hair = new Path();
+            hair.moveTo(headCx - headRx * 0.92f, headCy - headRy * 0.38f);
+            hair.quadTo(headCx - headRx * 0.85f, headCy - headRy * 1.02f,
+                    headCx, headCy - headRy * 1.0f);
+            hair.quadTo(headCx + headRx * 0.85f, headCy - headRy * 1.02f,
+                    headCx + headRx * 0.92f, headCy - headRy * 0.38f);
+            hair.quadTo(headCx + headRx * 0.45f, headCy - headRy * 0.72f,
+                    headCx, headCy - headRy * 0.66f);
+            hair.quadTo(headCx - headRx * 0.45f, headCy - headRy * 0.72f,
+                    headCx - headRx * 0.92f, headCy - headRy * 0.38f);
+            hair.close();
+            cv.drawPath(hair, p);
             p.setStyle(Paint.Style.STROKE);
-            p.setStrokeWidth(base * 0.028f);
-            p.setColor(recording ? Color.argb(220, 255, 170, 150)
-                    : Color.argb(200, 147, 197, 253));
-            cv.drawCircle(cx, cy, r - base * 0.014f, p);
-            p.setStrokeWidth(base * 0.012f);
-            p.setColor(Color.argb(90, 255, 255, 255));
-            cv.drawCircle(cx, cy, r * 0.92f, p);
-
-            // 高光斑
-            p.setStyle(Paint.Style.FILL);
-            p.setColor(Color.argb(70, 255, 255, 255));
-            cv.drawOval(cx - r * 0.55f, cy - r * 0.82f, cx + r * 0.05f, cy - r * 0.45f, p);
-
-            // 麦克风图形
-            float mw = r * 0.32f, mh = r * 0.5f;
-            float mx = cx - mw / 2, my = cy - r * 0.55f;
-            p.setColor(Color.WHITE);
-            cv.drawRoundRect(mx, my, mx + mw, my + mh, mw / 2, mw / 2, p);
-            p.setStyle(Paint.Style.STROKE);
-            p.setStrokeWidth(r * 0.07f);
+            p.setStrokeWidth(w * 0.014f);
             p.setStrokeCap(Paint.Cap.ROUND);
-            float arcR = r * 0.33f;
-            cv.drawArc(cx - arcR, my + mh - arcR, cx + arcR, my + mh + arcR,
-                    0, 180, false, p);
-            cv.drawLine(cx, my + mh + arcR, cx, my + mh + arcR + r * 0.16f, p);
-
-            // 文案
+            cv.drawArc(headCx - headRx * 0.06f, headCy - headRy * 1.22f,
+                    headCx + headRx * 0.34f, headCy - headRy * 0.88f,
+                    180, 150, false, p);
             p.setStyle(Paint.Style.FILL);
-            p.setTextAlign(Paint.Align.CENTER);
+
+            // 腮红
+            p.setColor(Color.argb(90, 244, 130, 130));
+            cv.drawOval(headCx - headRx * 0.78f, headCy + headRy * 0.18f,
+                    headCx - headRx * 0.42f, headCy + headRy * 0.42f, p);
+            cv.drawOval(headCx + headRx * 0.42f, headCy + headRy * 0.18f,
+                    headCx + headRx * 0.78f, headCy + headRy * 0.42f, p);
+
+            // 眼睛（眨眼压扁 + 张望偏移）+ 眉毛
+            float eyeY = headCy - headRy * 0.08f;
+            float eyeDx = headRx * 0.38f;
+            float eyeRx = headRx * 0.115f;
+            float eyeRy = headRy * 0.16f * Math.max(0.06f, eyeOpen);
+            float gx = glanceX * headRx * 0.09f;
+            p.setColor(Color.rgb(38, 30, 28));
+            cv.drawOval(headCx - eyeDx - eyeRx + gx, eyeY - eyeRy,
+                    headCx - eyeDx + eyeRx + gx, eyeY + eyeRy, p);
+            cv.drawOval(headCx + eyeDx - eyeRx + gx, eyeY - eyeRy,
+                    headCx + eyeDx + eyeRx + gx, eyeY + eyeRy, p);
+            if (eyeOpen > 0.5f) { // 眼睛高光
+                p.setColor(Color.WHITE);
+                cv.drawCircle(headCx - eyeDx + gx + eyeRx * 0.3f,
+                        eyeY - eyeRy * 0.35f, eyeRx * 0.32f, p);
+                cv.drawCircle(headCx + eyeDx + gx + eyeRx * 0.3f,
+                        eyeY - eyeRy * 0.35f, eyeRx * 0.32f, p);
+            }
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(w * 0.013f);
+            p.setColor(Color.rgb(70, 54, 46));
+            float browY = eyeY - headRy * 0.30f;
+            cv.drawArc(headCx - eyeDx - eyeRx * 1.3f, browY - headRy * 0.10f,
+                    headCx - eyeDx + eyeRx * 1.3f, browY + headRy * 0.14f,
+                    200, 140, false, p);
+            cv.drawArc(headCx + eyeDx - eyeRx * 1.3f, browY - headRy * 0.10f,
+                    headCx + eyeDx + eyeRx * 1.3f, browY + headRy * 0.14f,
+                    200, 140, false, p);
+            p.setStyle(Paint.Style.FILL);
+
+            // 鼻子小点
+            p.setColor(Color.argb(160, 214, 150, 118));
+            cv.drawOval(headCx - headRx * 0.045f, headCy + headRy * 0.16f,
+                    headCx + headRx * 0.045f, headCy + headRy * 0.26f, p);
+
+            // 嘴：0 微笑弧，1..4 张嘴（档位越高张越大）
+            float mouthCy = headCy + headRy * 0.46f;
+            if (mouth == 0) {
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(w * 0.016f);
+                p.setColor(Color.rgb(150, 72, 62));
+                cv.drawArc(headCx - headRx * 0.22f, mouthCy - headRy * 0.20f,
+                        headCx + headRx * 0.22f, mouthCy + headRy * 0.16f,
+                        25, 130, false, p);
+                p.setStyle(Paint.Style.FILL);
+            } else {
+                float mw = headRx * (0.16f + mouth * 0.045f);
+                float mh = headRy * (0.07f + mouth * 0.075f);
+                p.setColor(Color.rgb(122, 44, 44));
+                cv.drawOval(headCx - mw, mouthCy - mh, headCx + mw, mouthCy + mh, p);
+                p.setColor(Color.rgb(232, 120, 120)); // 舌头
+                cv.drawOval(headCx - mw * 0.62f, mouthCy + mh * 0.25f,
+                        headCx + mw * 0.62f, mouthCy + mh * 0.95f, p);
+            }
+
+            // 右上角时间（模仿参考图）
+            java.util.Calendar cal = java.util.Calendar.getInstance();
+            String time = String.format(java.util.Locale.US, "%d:%02d",
+                    cal.get(java.util.Calendar.HOUR_OF_DAY),
+                    cal.get(java.util.Calendar.MINUTE));
+            p.setColor(Color.WHITE);
+            p.setTextAlign(Paint.Align.RIGHT);
             p.setFakeBoldText(true);
-            p.setTextSize(r * 0.27f);
-            p.setShadowLayer(r * 0.04f, 0, r * 0.02f, Color.argb(160, 0, 0, 0));
-            cv.drawText(recording ? (recSec + " 秒") : "按住说话", cx, cy + r * 0.74f, p);
+            p.setTextSize(w * 0.085f);
+            p.setShadowLayer(6f, 0, 2f, Color.argb(180, 0, 0, 0));
+            cv.drawText(time, w * 0.90f, h * 0.135f, p);
             p.clearShadowLayer();
             p.setFakeBoldText(false);
+
+            // 朗读中：左上角 X 停止按钮（demo 的 tap X to stop）
+            if (speaking) {
+                float bx = w * 0.155f, by = h * 0.115f, br = w * 0.062f;
+                p.setColor(Color.argb(210, 30, 36, 52));
+                cv.drawCircle(bx, by, br, p);
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(w * 0.016f);
+                p.setColor(Color.WHITE);
+                float d = br * 0.45f;
+                cv.drawLine(bx - d, by - d, bx + d, by + d, p);
+                cv.drawLine(bx - d, by + d, bx + d, by - d, p);
+                p.setStyle(Paint.Style.FILL);
+            }
+
+            drawBottomIcons(cv, w, h);
+        }
+
+        // 底部三图标：电话 / 消息 / 麦克风（麦克风是核心，大一号高亮）
+        private void drawBottomIcons(Canvas cv, float w, float h) {
+            float iy = h * 0.875f;
+            float[] xs = {w * 0.215f, w * 0.5f, w * 0.785f};
+            // 电话、消息：描边圆钮
+            for (int i = 0; i < 2; i++) {
+                p.setStyle(Paint.Style.FILL);
+                p.setColor(Color.argb(190, 26, 32, 48));
+                cv.drawCircle(xs[i], iy, w * 0.088f, p);
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(w * 0.008f);
+                p.setColor(Color.argb(160, 148, 180, 220));
+                cv.drawCircle(xs[i], iy, w * 0.088f, p);
+            }
+            p.setStyle(Paint.Style.FILL);
+            drawPhoneIcon(cv, xs[0], iy, w * 0.048f);
+            drawChatIcon(cv, xs[1], iy, w * 0.05f);
+            // 麦克风：渐变大圆钮，录音时变红
+            float mr = w * (recording ? 0.118f : 0.108f);
+            p.setShader(new android.graphics.RadialGradient(
+                    xs[2] - mr * 0.35f, iy - mr * 0.4f, mr * 1.6f,
+                    recording
+                            ? new int[]{Color.rgb(255, 140, 90), Color.rgb(225, 45, 45),
+                                    Color.rgb(140, 18, 30)}
+                            : new int[]{Color.rgb(94, 234, 212), Color.rgb(56, 130, 246),
+                                    Color.rgb(67, 56, 202)},
+                    new float[]{0f, 0.55f, 1f},
+                    android.graphics.Shader.TileMode.CLAMP));
+            cv.drawCircle(xs[2], iy, mr, p);
+            p.setShader(null);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(w * 0.009f);
+            p.setColor(recording ? Color.argb(220, 255, 170, 150)
+                    : Color.argb(200, 147, 197, 253));
+            cv.drawCircle(xs[2], iy, mr - w * 0.005f, p);
+            p.setStyle(Paint.Style.FILL);
+            drawMicIcon(cv, xs[2], iy, mr * 0.52f);
+            if (recording) {
+                p.setColor(Color.WHITE);
+                p.setTextAlign(Paint.Align.CENTER);
+                p.setFakeBoldText(true);
+                p.setTextSize(w * 0.062f);
+                p.setShadowLayer(6f, 0, 2f, Color.argb(180, 0, 0, 0));
+                cv.drawText(recSec + " 秒", xs[2], iy - mr - h * 0.022f, p);
+                p.clearShadowLayer();
+                p.setFakeBoldText(false);
+            }
+        }
+
+        private void drawPhoneIcon(Canvas cv, float cx, float cy, float s) {
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(s * 0.34f);
+            p.setStrokeCap(Paint.Cap.ROUND);
+            p.setColor(Color.WHITE);
+            // 听筒弧线
+            cv.drawArc(cx - s, cy - s, cx + s, cy + s, 130, 200, false, p);
+            p.setStyle(Paint.Style.FILL);
+            cv.drawCircle(cx - s * 0.82f, cy - s * 0.55f, s * 0.30f, p);
+            cv.drawCircle(cx + s * 0.82f, cy - s * 0.55f, s * 0.30f, p);
+        }
+
+        private void drawChatIcon(Canvas cv, float cx, float cy, float s) {
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(s * 0.26f);
+            p.setColor(Color.WHITE);
+            cv.drawRoundRect(cx - s, cy - s * 0.78f, cx + s, cy + s * 0.55f,
+                    s * 0.45f, s * 0.45f, p);
+            p.setStyle(Paint.Style.FILL);
+            Path tail = new Path();
+            tail.moveTo(cx - s * 0.45f, cy + s * 0.5f);
+            tail.lineTo(cx - s * 0.45f, cy + s * 1.0f);
+            tail.lineTo(cx + s * 0.1f, cy + s * 0.5f);
+            tail.close();
+            cv.drawPath(tail, p);
+            for (int i = -1; i <= 1; i++) {
+                cv.drawCircle(cx + i * s * 0.48f, cy - s * 0.12f, s * 0.13f, p);
+            }
+        }
+
+        private void drawMicIcon(Canvas cv, float cx, float cy, float s) {
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(Color.WHITE);
+            float mw = s * 0.62f, mh = s * 1.05f;
+            cv.drawRoundRect(cx - mw / 2, cy - s * 0.95f, cx + mw / 2,
+                    cy - s * 0.95f + mh, mw / 2, mw / 2, p);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(s * 0.20f);
+            p.setStrokeCap(Paint.Cap.ROUND);
+            float arcR = s * 0.62f;
+            cv.drawArc(cx - arcR, cy - arcR * 0.35f, cx + arcR, cy + arcR * 1.65f,
+                    0, 180, false, p);
+            cv.drawLine(cx, cy + arcR * 1.3f, cx, cy + s * 1.05f, p);
+            p.setStyle(Paint.Style.FILL);
         }
     }
 
@@ -157,35 +478,71 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         pageW = getResources().getDisplayMetrics().widthPixels;
         int screenH = getResources().getDisplayMetrics().heightPixels;
-        int dia = (int) (Math.min(pageW, screenH) * 0.62f);
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setGravity(Gravity.CENTER);
+        // 第一页：全屏头像 + 状态胶囊（底部图标之上）
+        android.widget.FrameLayout root = new android.widget.FrameLayout(this);
         root.setBackground(makeBg());
         root.setLayoutParams(new LinearLayout.LayoutParams(pageW,
                 LinearLayout.LayoutParams.MATCH_PARENT));
-        btn = new CircleButton(this);
-        btn.setLayoutParams(new LinearLayout.LayoutParams(dia, dia));
-        btn.setOnTouchListener(new View.OnTouchListener() {
+        avatar = new AvatarView(this);
+        avatar.setLayoutParams(new android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT));
+        avatar.setOnTouchListener(new View.OnTouchListener() {
+            private float downX, downY;
+            private int zone; // 0 头像区，1 电话，2 消息，3 麦克风，4 停止X
             @Override public boolean onTouch(View v, MotionEvent ev) {
+                float w = v.getWidth(), h = v.getHeight();
+                float x = ev.getX(), y = ev.getY();
                 if (ev.getAction() == MotionEvent.ACTION_DOWN) {
-                    v.getParent().requestDisallowInterceptTouchEvent(true);
-                    if (autoMode && recorder != null) {
-                        autoMode = false;
-                        stopRecord();
+                    downX = x; downY = y;
+                    if (avatar.isSpeaking() && x < w * 0.30f && y < h * 0.22f) {
+                        zone = 4;
+                    } else if (y > h * 0.76f) {
+                        zone = x < w * 0.36f ? 1 : (x < w * 0.64f ? 2 : 3);
                     } else {
-                        startRecord();
+                        zone = 0;
                     }
-                } else if ((ev.getAction() == MotionEvent.ACTION_UP
-                        || ev.getAction() == MotionEvent.ACTION_CANCEL)
-                        && !autoMode) {
-                    stopRecord();
+                    if (zone == 3) {
+                        // 麦克风按住说话：不让横滑翻页抢走手势
+                        v.getParent().requestDisallowInterceptTouchEvent(true);
+                        if (autoMode && recorder != null) {
+                            autoMode = false;
+                            stopRecord();
+                        } else {
+                            startRecord();
+                        }
+                    } else if (zone != 0) {
+                        v.getParent().requestDisallowInterceptTouchEvent(true);
+                    }
+                    return true;
+                } else if (ev.getAction() == MotionEvent.ACTION_UP) {
+                    boolean tap = Math.abs(x - downX) < w * 0.06f
+                            && Math.abs(y - downY) < h * 0.06f;
+                    if (zone == 3) {
+                        if (!autoMode) stopRecord();
+                    } else if (tap && zone == 4) {
+                        stopSpeaking();
+                    } else if (tap && zone == 1) {
+                        tvStatus.setText("通话在手机上和 Lisa 聊");
+                    } else if (tap && zone == 2) {
+                        pager.smoothScrollTo(pageW, 0);
+                        updateDots(1);
+                        refreshHistory();
+                    } else if (tap && zone == 0 && avatar.isSpeaking()) {
+                        stopSpeaking(); // 点头像也能打断朗读
+                    }
+                    zone = 0;
+                    return true;
+                } else if (ev.getAction() == MotionEvent.ACTION_CANCEL) {
+                    if (zone == 3 && !autoMode) stopRecord();
+                    zone = 0;
+                    return true;
                 }
                 return true;
             }
         });
-        root.addView(btn);
+        root.addView(avatar);
         tvStatus = new TextView(this);
         tvStatus.setText("");
         tvStatus.setTextSize(13);
@@ -193,10 +550,12 @@ public class MainActivity extends Activity {
         tvStatus.setGravity(Gravity.CENTER);
         tvStatus.setPadding(28, 10, 28, 10);
         tvStatus.setBackground(makePill());
-        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        statusLp.topMargin = (int) (screenH * 0.035f);
+        android.widget.FrameLayout.LayoutParams statusLp =
+                new android.widget.FrameLayout.LayoutParams(
+                        android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                        android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                        Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        statusLp.bottomMargin = (int) (screenH * 0.185f);
         tvStatus.setLayoutParams(statusLp);
         root.addView(tvStatus);
 
@@ -253,7 +612,7 @@ public class MainActivity extends Activity {
                         LinearLayout.LayoutParams.WRAP_CONTENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT,
                         Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        dotsLp.bottomMargin = (int) (screenH * 0.045f);
+        dotsLp.bottomMargin = (int) (screenH * 0.028f);
         dots.setLayoutParams(dotsLp);
         frame.addView(dots);
         updateDots(0);
@@ -275,7 +634,14 @@ public class MainActivity extends Activity {
         handleAutoRecord(getIntent());
     }
 
-    // 深蓝黑径向渐变背景（中心微亮，边缘沉下去，衬托按钮）
+    // 打断朗读：通知 CollectService 停 TTS/音频并 ack，界面立即复位
+    private void stopSpeaking() {
+        startSvc(CollectService.ACTION_STOP_SPEAK);
+        avatar.setSpeaking(false);
+        tvStatus.setText("已停止朗读");
+    }
+
+    // 深蓝黑径向渐变背景（中心微亮，边缘沉下去，衬托头像）
     private android.graphics.drawable.GradientDrawable makeBg() {
         android.graphics.drawable.GradientDrawable g =
                 new android.graphics.drawable.GradientDrawable();
@@ -337,10 +703,21 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         refreshHistory();
+        if (avatar != null) avatar.startAnim();
+        ui.removeCallbacks(tick);
+        ui.post(tick);
         if (recorder == null && tvStatus != null) {
             tvStatus.setText(CollectService.bleReadyForUi
                     ? "蓝牙已连接" : "蓝牙未连接（走 WiFi）");
         }
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        // 息屏/后台停动画和轮询，省电
+        if (avatar != null) avatar.stopAnim();
+        ui.removeCallbacks(tick);
     }
 
     private void refreshHistory() {
@@ -433,7 +810,7 @@ public class MainActivity extends Activity {
         handleAutoRecord(intent);
     }
 
-    // 按键唤起：打开即录，点圆形按钮结束发送
+    // 按键唤起：打开即录，点麦克风结束发送
     private void handleAutoRecord(Intent intent) {
         if (intent == null) return;
         String auto = intent.getStringExtra("auto_record");
@@ -442,7 +819,7 @@ public class MainActivity extends Activity {
             if (pager != null) pager.scrollTo(0, 0);
             autoMode = true;
             startRecord();
-            if (recorder != null) tvStatus.setText("录音中，说完点按钮发送");
+            if (recorder != null) tvStatus.setText("录音中，说完点麦克风发送");
             else autoMode = false;
         }
     }
@@ -466,9 +843,10 @@ public class MainActivity extends Activity {
             recorder.prepare();
             recorder.start();
             recStartMs = System.currentTimeMillis();
-            btn.setRecording(true);
+            recMaxAmp = 0;
+            silenceHintShown = false;
+            avatar.setRecording(true);
             tvStatus.setText("松手发送");
-            ui.post(tick);
             Log.i(TAG, "record start");
         } catch (Exception e) {
             Log.e(TAG, "record start fail: " + e);
@@ -482,8 +860,7 @@ public class MainActivity extends Activity {
 
     private void stopRecord() {
         if (recorder == null) return;
-        ui.removeCallbacks(tick);
-        btn.setRecording(false);
+        avatar.setRecording(false);
         boolean ok = false;
         try {
             recorder.stop(); // 同步收尾：写 moov 后才返回

@@ -36,6 +36,7 @@ public class CollectService extends Service {
     private static final String TAG = "LisaWatch";
     public static final String ACTION_UPLOAD_VOICE = "com.lisa.watchprobe.UPLOAD_VOICE";
     public static final String ACTION_POLL_REPLY = "com.lisa.watchprobe.POLL_REPLY";
+    public static final String ACTION_STOP_SPEAK = "com.lisa.watchprobe.STOP_SPEAK";
 
     private Handler handler;
 
@@ -416,11 +417,29 @@ public class CollectService extends Service {
         return b.build();
     }
 
+    // 界面打断朗读（v2.8）：停 TTS/音频、清待播、复位并 ack，避免网关重发
+    private void stopSpeaking() {
+        Log.i(TAG, "stop speaking requested, playing=" + playingReply);
+        pendingSpeakText = null; pendingSpeakId = null; pendingSpeakAudio = null;
+        try { if (tts != null) tts.stop(); } catch (Exception ignored) {}
+        try {
+            android.media.MediaPlayer mp = currentPlayer;
+            if (mp != null) { mp.stop(); mp.release(); }
+        } catch (Exception ignored) {}
+        currentPlayer = null;
+        if (playingReply) {
+            playingReply = false;
+            ackReply(lastPlayedReplyId, lastReplyViaBle);
+        }
+    }
+
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null) {
             String a = intent.getAction();
-            if (ACTION_UPLOAD_VOICE.equals(a)) {
+            if (ACTION_STOP_SPEAK.equals(a)) {
+                stopSpeaking();
+            } else if (ACTION_UPLOAD_VOICE.equals(a)) {
                 uploadVoiceQueue();
             } else if (ACTION_POLL_REPLY.equals(a)) {
                 schedulePollAlarm(this);
@@ -594,11 +613,12 @@ public class CollectService extends Service {
         }
     }
 
-    private volatile boolean playingReply = false;
+    public static volatile boolean playingReply = false; // 界面读它驱动头像朗读动画
     private volatile long playingSince = 0;
     private volatile String lastPlayedReplyId = null;
     private volatile boolean lastReplyViaBle = false;
     private volatile String pendingAckId = null;
+    private volatile android.media.MediaPlayer currentPlayer = null;
     private volatile boolean pendingAckViaBle = false;
 
     private void pollReply() {
@@ -702,6 +722,7 @@ public class CollectService extends Service {
             am.setMode(android.media.AudioManager.MODE_NORMAL);
             am.setSpeakerphoneOn(true);
             final android.media.MediaPlayer mp = new android.media.MediaPlayer();
+            currentPlayer = mp;
             mp.setWakeMode(CollectService.this, PowerManager.PARTIAL_WAKE_LOCK);
             mp.setAudioStreamType(android.media.AudioManager.STREAM_MUSIC);
             mp.setDataSource(f.getAbsolutePath());
