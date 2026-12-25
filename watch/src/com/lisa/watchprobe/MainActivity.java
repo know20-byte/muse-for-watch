@@ -19,9 +19,9 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
-// Lisa手表界面 v2.8：第一页全屏头像（模仿官方 Muse 手表界面：大头像、右上角时间、
-// 底部电话/消息/麦克风三图标），头像动画移植自 kwindla/meta-muse-realtime-embedded-demo
-// 的 DevilFace/DevilAnimation 思路（待机眨眼+张望、说话嘴随音量、朗读可点 X 打断）。
+// Lisa手表界面 v2.9.3：第一页全屏 Muse 默认头像 Jolly（模仿官方 Muse 手表界面：
+// 大头像、右上角时间、底部电话/消息/麦克风三图标），待机呼吸、录音波纹随音量、
+// 朗读可点 X/点头像打断。
 // 交互不变：按住麦克风说话、左滑（或点消息图标）看历史。回复接收/朗读由
 // CollectService 负责，本界面只管录音、头像动画与历史展示。
 public class MainActivity extends Activity {
@@ -65,33 +65,36 @@ public class MainActivity extends Activity {
         }
     };
 
-    // 全屏头像：代码绘制的可爱脸 + 小西装（呼应参考图），不使用真人照片。
-    // 动画节奏借鉴 demo：眨眼间隔 3~6 秒、闭眼 180ms、随机张望 300~500ms、
-    // 嘴型分 5 档带迟滞防抖；息屏/后台由 Activity onPause 停掉动画省电。
+    // 全屏头像 v2.9.3：Muse 默认头像 Jolly 图片（白底已抠透明，res/drawable-nodpi/jolly.webp），
+    // 深色底全屏展示，模仿官方界面。动画轻量版：待机呼吸缩放、录音波纹随音量、
+    // 朗读时轻微律动 + 点 X/点头像打断；不再在图片上叠画五官。
     private class AvatarView extends View {
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint bmpPaint = new Paint(Paint.ANTI_ALIAS_FLAG
+                | Paint.FILTER_BITMAP_FLAG);
         private final java.util.Random rnd = new java.util.Random();
+        private android.graphics.Bitmap jolly;
         boolean recording;
         private boolean speaking;
         private float level;        // 录音音量 0..1（平滑后）
-        private float envelope;     // 嘴型包络（demo 的 envelope 思路）
+        private float envelope;     // 律动包络
         private long recSec;
-        private int mouth;          // 0 微笑，1..4 张嘴档位
-        private float eyeOpen = 1f; // 1 睁眼，0 闭眼
-        private float glanceX;      // 眼珠横向偏移 -1..1
-        private long nextBlinkAt;
-        private long blinkStartAt;
-        private long nextGlanceAt;
-        private long glanceEndAt;
-        private float glanceTarget;
         private boolean animRunning;
         private long speakStartAt;
+        private final long bornAt = System.currentTimeMillis();
 
         AvatarView(Context c) {
             super(c);
-            long now = System.currentTimeMillis();
-            nextBlinkAt = now + 3000 + rnd.nextInt(3000);
-            nextGlanceAt = now + 2000 + rnd.nextInt(3000);
+            try {
+                int id = c.getResources().getIdentifier("jolly", "drawable",
+                        c.getPackageName());
+                if (id != 0) {
+                    jolly = android.graphics.BitmapFactory.decodeResource(
+                            c.getResources(), id);
+                }
+            } catch (Exception e) {
+                Log.e(TAG, "jolly decode fail: " + e);
+            }
         }
 
         void setRecording(boolean r) {
@@ -99,7 +102,6 @@ public class MainActivity extends Activity {
             recSec = 0;
             level = 0;
             envelope = 0;
-            mouth = 0;
             invalidate();
         }
 
@@ -131,13 +133,11 @@ public class MainActivity extends Activity {
                 if (!animRunning) return;
                 stepAnimation(System.currentTimeMillis());
                 invalidate();
-                // 录音/朗读时 80ms 一帧跟嘴型，待机 150ms 足够眨眼
                 postDelayed(this, (recording || speaking) ? 80 : 150);
             }
         };
 
         private void stepAnimation(long now) {
-            // 嘴型：录音用真实振幅包络，朗读用合成包络（TTS 拿不到 RMS）
             float target = 0f;
             if (recording) {
                 target = level;
@@ -146,54 +146,16 @@ public class MainActivity extends Activity {
                 target = (float) Math.max(0, Math.min(1,
                         0.45 + 0.35 * Math.sin(t * 11.0)
                                 + 0.25 * Math.sin(t * 23.7 + 1.3)));
-                if (rnd.nextInt(12) == 0) target *= 0.25f; // 偶尔停顿像换气
+                if (rnd.nextInt(12) == 0) target *= 0.25f;
             }
             envelope += (target - envelope) * (target > envelope ? 0.6f : 0.35f);
-            float[] limits = {0.08f, 0.28f, 0.5f, 0.72f};
-            int m = 0;
-            while (m < limits.length && envelope >= limits[m]) m++;
-            // 边界迟滞防抖（demo 同款）
-            if (mouth == 0 || (m > mouth && envelope > limits[m - 1] + 0.04f)
-                    || (m < mouth && envelope < limits[m] - 0.04f)) {
-                mouth = m;
-            }
-
-            // 眨眼：3~6 秒一次，180ms 闭合过程；说话/录音时眼睛睁大不眨
-            if (recording || speaking) {
-                eyeOpen = 1f;
-                blinkStartAt = 0;
-                nextBlinkAt = now + 3000 + rnd.nextInt(3000);
-                glanceX += (0 - glanceX) * 0.3f;
-                return;
-            }
-            if (blinkStartAt == 0 && now >= nextBlinkAt) blinkStartAt = now;
-            if (blinkStartAt != 0) {
-                long age = now - blinkStartAt;
-                if (age < 60) eyeOpen = 0.45f;
-                else if (age < 120) eyeOpen = 0.05f;
-                else if (age < 180) eyeOpen = 0.45f;
-                else {
-                    eyeOpen = 1f;
-                    blinkStartAt = 0;
-                    nextBlinkAt = now + 3000 + rnd.nextInt(3000);
-                }
-            } else {
-                eyeOpen = 1f;
-            }
-            // 张望：2~5 秒一次，瞥向一侧 300~500ms
-            if (now >= nextGlanceAt) {
-                glanceTarget = rnd.nextBoolean() ? 1f : -1f;
-                glanceEndAt = now + 300 + rnd.nextInt(200);
-                nextGlanceAt = now + 2000 + rnd.nextInt(3000);
-            }
-            float want = now < glanceEndAt ? glanceTarget : 0f;
-            glanceX += (want - glanceX) * 0.35f;
         }
 
         @Override
         protected void onDraw(Canvas cv) {
             float w = getWidth(), h = getHeight();
             float cx = w / 2f;
+            long now = System.currentTimeMillis();
             // 深色背景（径向微亮）
             p.setShader(new android.graphics.RadialGradient(cx, h * 0.42f, w * 0.85f,
                     new int[]{Color.rgb(23, 30, 52), Color.rgb(3, 5, 10)},
@@ -202,148 +164,39 @@ public class MainActivity extends Activity {
             cv.drawRect(0, 0, w, h, p);
             p.setShader(null);
 
-            // 录音波纹：随音量扩散的红圈
-            float headCx = cx, headCy = h * 0.40f;
-            float headRx = w * 0.335f, headRy = h * 0.315f;
+            // 待机呼吸：4 秒周期轻微缩放+上下浮动；录音/朗读叠加律动
+            double bt = (now - bornAt) / 1000.0;
+            float breathe = (float) Math.sin(bt * Math.PI / 2.0);
+            float scale = 1f + breathe * 0.012f + envelope * 0.025f;
+            float bob = breathe * h * 0.006f;
+
+            // 录音波纹：随音量扩散的红圈（在角色身后）
+            float ringCy = h * 0.40f + bob;
             if (recording) {
                 p.setStyle(Paint.Style.STROKE);
                 for (int i = 0; i < 2; i++) {
-                    float ph = ((System.currentTimeMillis() / 900f) + i * 0.5f) % 1f;
+                    float ph = ((now / 900f) + i * 0.5f) % 1f;
                     p.setStrokeWidth(w * 0.012f);
                     p.setColor(Color.argb((int) (170 * (1 - ph)), 255, 90, 70));
-                    float rr = headRx * (1.06f + ph * (0.16f + level * 0.22f));
-                    cv.drawOval(headCx - rr, headCy - rr * 0.94f,
-                            headCx + rr, headCy + rr * 0.94f, p);
+                    float rr = w * 0.36f * (1.02f + ph * (0.14f + level * 0.20f));
+                    cv.drawOval(cx - rr, ringCy - rr * 0.94f,
+                            cx + rr, ringCy + rr * 0.94f, p);
                 }
-            }
-
-            // 小西装身体（底部，衬托三图标）
-            float bodyTop = h * 0.665f;
-            p.setStyle(Paint.Style.FILL);
-            p.setColor(Color.rgb(24, 27, 36));
-            Path body = new Path();
-            body.moveTo(cx - w * 0.40f, h);
-            body.lineTo(cx - w * 0.335f, bodyTop);
-            body.quadTo(cx, bodyTop - h * 0.045f, cx + w * 0.335f, bodyTop);
-            body.lineTo(cx + w * 0.40f, h);
-            body.close();
-            cv.drawPath(body, p);
-            // 白衬衫 + 红领带
-            p.setColor(Color.rgb(240, 242, 245));
-            Path shirt = new Path();
-            shirt.moveTo(cx - w * 0.085f, bodyTop - h * 0.01f);
-            shirt.lineTo(cx + w * 0.085f, bodyTop - h * 0.01f);
-            shirt.lineTo(cx, bodyTop + h * 0.16f);
-            shirt.close();
-            cv.drawPath(shirt, p);
-            p.setColor(Color.rgb(185, 28, 40));
-            Path tie = new Path();
-            tie.moveTo(cx - w * 0.026f, bodyTop);
-            tie.lineTo(cx + w * 0.026f, bodyTop);
-            tie.lineTo(cx + w * 0.016f, bodyTop + h * 0.115f);
-            tie.lineTo(cx, bodyTop + h * 0.145f);
-            tie.lineTo(cx - w * 0.016f, bodyTop + h * 0.115f);
-            tie.close();
-            cv.drawPath(tie, p);
-
-            // 耳朵
-            p.setColor(Color.rgb(250, 205, 180));
-            cv.drawCircle(headCx - headRx * 0.98f, headCy + headRy * 0.05f,
-                    headRx * 0.16f, p);
-            cv.drawCircle(headCx + headRx * 0.98f, headCy + headRy * 0.05f,
-                    headRx * 0.16f, p);
-            // 头（径向渐变，高光偏左上）
-            p.setShader(new android.graphics.RadialGradient(
-                    headCx - headRx * 0.35f, headCy - headRy * 0.45f, headRx * 1.7f,
-                    new int[]{Color.rgb(255, 226, 205), Color.rgb(252, 205, 178),
-                            Color.rgb(240, 178, 148)},
-                    new float[]{0f, 0.6f, 1f},
-                    android.graphics.Shader.TileMode.CLAMP));
-            cv.drawOval(headCx - headRx, headCy - headRy,
-                    headCx + headRx, headCy + headRy, p);
-            p.setShader(null);
-            // 头发：顶部一层弧 + 小呆毛
-            p.setColor(Color.rgb(52, 42, 38));
-            Path hair = new Path();
-            hair.moveTo(headCx - headRx * 0.92f, headCy - headRy * 0.38f);
-            hair.quadTo(headCx - headRx * 0.85f, headCy - headRy * 1.02f,
-                    headCx, headCy - headRy * 1.0f);
-            hair.quadTo(headCx + headRx * 0.85f, headCy - headRy * 1.02f,
-                    headCx + headRx * 0.92f, headCy - headRy * 0.38f);
-            hair.quadTo(headCx + headRx * 0.45f, headCy - headRy * 0.72f,
-                    headCx, headCy - headRy * 0.66f);
-            hair.quadTo(headCx - headRx * 0.45f, headCy - headRy * 0.72f,
-                    headCx - headRx * 0.92f, headCy - headRy * 0.38f);
-            hair.close();
-            cv.drawPath(hair, p);
-            p.setStyle(Paint.Style.STROKE);
-            p.setStrokeWidth(w * 0.014f);
-            p.setStrokeCap(Paint.Cap.ROUND);
-            cv.drawArc(headCx - headRx * 0.06f, headCy - headRy * 1.22f,
-                    headCx + headRx * 0.34f, headCy - headRy * 0.88f,
-                    180, 150, false, p);
-            p.setStyle(Paint.Style.FILL);
-
-            // 腮红
-            p.setColor(Color.argb(90, 244, 130, 130));
-            cv.drawOval(headCx - headRx * 0.78f, headCy + headRy * 0.18f,
-                    headCx - headRx * 0.42f, headCy + headRy * 0.42f, p);
-            cv.drawOval(headCx + headRx * 0.42f, headCy + headRy * 0.18f,
-                    headCx + headRx * 0.78f, headCy + headRy * 0.42f, p);
-
-            // 眼睛（眨眼压扁 + 张望偏移）+ 眉毛
-            float eyeY = headCy - headRy * 0.08f;
-            float eyeDx = headRx * 0.38f;
-            float eyeRx = headRx * 0.115f;
-            float eyeRy = headRy * 0.16f * Math.max(0.06f, eyeOpen);
-            float gx = glanceX * headRx * 0.09f;
-            p.setColor(Color.rgb(38, 30, 28));
-            cv.drawOval(headCx - eyeDx - eyeRx + gx, eyeY - eyeRy,
-                    headCx - eyeDx + eyeRx + gx, eyeY + eyeRy, p);
-            cv.drawOval(headCx + eyeDx - eyeRx + gx, eyeY - eyeRy,
-                    headCx + eyeDx + eyeRx + gx, eyeY + eyeRy, p);
-            if (eyeOpen > 0.5f) { // 眼睛高光
-                p.setColor(Color.WHITE);
-                cv.drawCircle(headCx - eyeDx + gx + eyeRx * 0.3f,
-                        eyeY - eyeRy * 0.35f, eyeRx * 0.32f, p);
-                cv.drawCircle(headCx + eyeDx + gx + eyeRx * 0.3f,
-                        eyeY - eyeRy * 0.35f, eyeRx * 0.32f, p);
-            }
-            p.setStyle(Paint.Style.STROKE);
-            p.setStrokeWidth(w * 0.013f);
-            p.setColor(Color.rgb(70, 54, 46));
-            float browY = eyeY - headRy * 0.30f;
-            cv.drawArc(headCx - eyeDx - eyeRx * 1.3f, browY - headRy * 0.10f,
-                    headCx - eyeDx + eyeRx * 1.3f, browY + headRy * 0.14f,
-                    200, 140, false, p);
-            cv.drawArc(headCx + eyeDx - eyeRx * 1.3f, browY - headRy * 0.10f,
-                    headCx + eyeDx + eyeRx * 1.3f, browY + headRy * 0.14f,
-                    200, 140, false, p);
-            p.setStyle(Paint.Style.FILL);
-
-            // 鼻子小点
-            p.setColor(Color.argb(160, 214, 150, 118));
-            cv.drawOval(headCx - headRx * 0.045f, headCy + headRy * 0.16f,
-                    headCx + headRx * 0.045f, headCy + headRy * 0.26f, p);
-
-            // 嘴：0 微笑弧，1..4 张嘴（档位越高张越大）
-            float mouthCy = headCy + headRy * 0.46f;
-            if (mouth == 0) {
-                p.setStyle(Paint.Style.STROKE);
-                p.setStrokeWidth(w * 0.016f);
-                p.setColor(Color.rgb(150, 72, 62));
-                cv.drawArc(headCx - headRx * 0.22f, mouthCy - headRy * 0.20f,
-                        headCx + headRx * 0.22f, mouthCy + headRy * 0.16f,
-                        25, 130, false, p);
                 p.setStyle(Paint.Style.FILL);
+            }
+
+            // Jolly 大图：占屏高约 78%，脚部没入底部图标区之后
+            if (jolly != null) {
+                float dh = h * 0.78f * scale;
+                float dw = dh * jolly.getWidth() / (float) jolly.getHeight();
+                float left = cx - dw / 2f;
+                float top = h * 0.035f + bob - (dh - h * 0.78f) / 2f;
+                cv.drawBitmap(jolly, null,
+                        new android.graphics.RectF(left, top, left + dw, top + dh),
+                        bmpPaint);
             } else {
-                float mw = headRx * (0.16f + mouth * 0.045f);
-                float mh = headRy * (0.07f + mouth * 0.075f);
-                p.setColor(Color.rgb(122, 44, 44));
-                cv.drawOval(headCx - mw, mouthCy - mh, headCx + mw, mouthCy + mh, p);
-                p.setColor(Color.rgb(232, 120, 120)); // 舌头
-                cv.drawOval(headCx - mw * 0.62f, mouthCy + mh * 0.25f,
-                        headCx + mw * 0.62f, mouthCy + mh * 0.95f, p);
+                p.setColor(Color.rgb(240, 228, 205));
+                cv.drawCircle(cx, h * 0.40f, w * 0.30f, p);
             }
 
             // 右上角时间（模仿参考图）
@@ -360,7 +213,7 @@ public class MainActivity extends Activity {
             p.clearShadowLayer();
             p.setFakeBoldText(false);
 
-            // 朗读中：左上角 X 停止按钮（demo 的 tap X to stop）
+            // 朗读中：左上角 X 停止按钮
             if (speaking) {
                 float bx = w * 0.155f, by = h * 0.115f, br = w * 0.062f;
                 p.setColor(Color.argb(210, 30, 36, 52));
