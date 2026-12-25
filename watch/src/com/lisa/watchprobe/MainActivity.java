@@ -19,9 +19,9 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
-// Lisa手表界面 v2.9.3：第一页全屏 Muse 默认头像 Jolly（模仿官方 Muse 手表界面：
+// Lisa手表界面 v2.9.4：第一页全屏 Muse 默认头像 Jolly（模仿官方 Muse 手表界面：
 // 大头像、右上角时间、底部电话/消息/麦克风三图标），待机呼吸、录音波纹随音量、
-// 朗读可点 X/点头像打断。
+// 录音大号秒数计时牌、朗读可点 X/点头像打断。
 // 交互不变：按住麦克风说话、左滑（或点消息图标）看历史。回复接收/朗读由
 // CollectService 负责，本界面只管录音、头像动画与历史展示。
 public class MainActivity extends Activity {
@@ -269,13 +269,43 @@ public class MainActivity extends Activity {
             p.setStyle(Paint.Style.FILL);
             drawMicIcon(cv, mx, iy, mr * 0.52f);
             if (recording) {
-                p.setColor(Color.WHITE);
-                p.setTextAlign(Paint.Align.CENTER);
+                // 大号录音计时牌（v2.9.4，用户要看清录了几秒）：麦克风按钮上方、
+                // Jolly 肚子位置，不挡脸和按钮。深色胶囊+红描边+闪烁红点+大字
+                // 0:03，每秒更新（tick 100ms 喂 recSec，动画 80ms 重绘），
+                // 松手 recording=false 即消失。
+                String t = String.format(java.util.Locale.US, "%d:%02d",
+                        recSec / 60, recSec % 60);
                 p.setFakeBoldText(true);
-                p.setTextSize(w * 0.062f);
-                p.setShadowLayer(6f, 0, 2f, Color.argb(180, 0, 0, 0));
-                cv.drawText(recSec + " 秒", mx, iy - mr - h * 0.022f, p);
-                p.clearShadowLayer();
+                p.setTextSize(w * 0.115f);
+                float tw = p.measureText(t);
+                float dotR = w * 0.026f;
+                float padX = w * 0.055f;
+                float pillW = padX * 2 + dotR * 2 + w * 0.035f + tw;
+                float pillH = w * 0.17f;
+                float pillCy = iy - mr - h * 0.115f;
+                float pillL = mx - pillW / 2f;
+                float pillT = pillCy - pillH / 2f;
+                p.setStyle(Paint.Style.FILL);
+                p.setColor(Color.argb(225, 12, 16, 28));
+                cv.drawRoundRect(pillL, pillT, pillL + pillW, pillT + pillH,
+                        pillH / 2f, pillH / 2f, p);
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(w * 0.009f);
+                p.setColor(Color.rgb(248, 113, 113));
+                cv.drawRoundRect(pillL, pillT, pillL + pillW, pillT + pillH,
+                        pillH / 2f, pillH / 2f, p);
+                p.setStyle(Paint.Style.FILL);
+                // 红点 1 秒周期闪烁
+                boolean dotOn = (System.currentTimeMillis() / 500) % 2 == 0;
+                p.setColor(dotOn ? Color.rgb(255, 70, 60)
+                        : Color.argb(110, 255, 70, 60));
+                float dotCx = pillL + padX + dotR;
+                cv.drawCircle(dotCx, pillCy, dotR, p);
+                p.setColor(Color.WHITE);
+                p.setTextAlign(Paint.Align.LEFT);
+                Paint.FontMetrics fm = p.getFontMetrics();
+                float baseline = pillCy - (fm.ascent + fm.descent) / 2f;
+                cv.drawText(t, dotCx + dotR + w * 0.035f, baseline, p);
                 p.setFakeBoldText(false);
             }
         }
