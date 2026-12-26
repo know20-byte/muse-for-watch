@@ -315,7 +315,18 @@ final class GatewayManager: NSObject, ObservableObject {
             connectionStateText = "已连接手表"
             if !wasConnected {
                 log("手表连接就绪")
-                sendStatus("gateway ready")
+                // 触发 MTU 协商：iOS 在首次读取 maximumWriteValueLength
+                // 或写入超过当前 MTU 的长值时才发起 MTU exchange。
+                // 不触发时 MTU 卡在 23，手表每帧只能带 15 字节，
+                // 语音分片上千帧必然中途失败（2026-12-26 实测）。
+                if let peripheral {
+                    let maxResp = peripheral.maximumWriteValueLength(for: .withResponse)
+                    let maxNoResp = peripheral.maximumWriteValueLength(for: .withoutResponse)
+                    log("MTU 协商触发：最大写入 withResponse=\(maxResp) withoutResponse=\(maxNoResp)")
+                }
+                // 填充到 180 字节的长 status 帧，强制长写走 MTU 协商；
+                // 手表端按前缀识别 "gateway ready"，尾部空格忽略。
+                sendStatus("gateway ready" + String(repeating: " ", count: 167))
                 pollReply()
             }
         }
