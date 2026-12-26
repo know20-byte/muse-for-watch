@@ -1,7 +1,8 @@
 import Foundation
 
 /// 与用户自配服务器（Mac receiver）的 HTTP 接口：
-/// - POST {base}/watch-voice?type=voice        body = m4a 字节，头 X-Lisa-Token
+/// - POST {base}/watch-voice?type=voice&name=文件名  body = m4a 字节，头 X-Lisa-Token
+///   （name 为手表录音文件名，服务器清洗后作入库名主体，便于追溯/去重核对）
 /// - GET  {base}/watch-voice/reply             204 = 无回复；200 时文字在头
 ///                                             X-Reply-Text-B64（Base64 UTF-8），
 ///                                             id 在头 X-Reply-Id
@@ -79,8 +80,14 @@ enum ServerClient {
 
     // MARK: - 接口
 
-    static func uploadVoice(_ data: Data, baseURL: String, token: String) async throws {
-        var request = try makeRequest(baseURL: baseURL, pathAndQuery: "/watch-voice?type=voice", token: token)
+    static func uploadVoice(_ data: Data, name: String,
+                            baseURL: String, token: String) async throws {
+        let encodedName = name.addingPercentEncoding(
+            withAllowedCharacters: .urlQueryAllowed) ?? ""
+        let path = encodedName.isEmpty
+            ? "/watch-voice?type=voice"
+            : "/watch-voice?type=voice&name=\(encodedName)"
+        var request = try makeRequest(baseURL: baseURL, pathAndQuery: path, token: token)
         request.httpMethod = "POST"
         request.setValue("audio/mp4", forHTTPHeaderField: "Content-Type")
         request.httpBody = data

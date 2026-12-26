@@ -40,6 +40,7 @@ public class MainActivity extends Activity {
     private final Handler ui = new Handler();
     private boolean autoMode; // 按键唤起自动录音：点麦克风结束发送
     private boolean clearArmed; // 清空历史两段确认：第一次点变“确认清空？”
+    private long lastShownVoiceResultAt; // 已显示过的语音发送结果时间戳
 
     // 录音/朗读状态轮询：振幅喂给头像嘴型，静音超 2 秒轻提示（不自动结束）
     private final Runnable tick = new Runnable() {
@@ -61,6 +62,14 @@ public class MainActivity extends Activity {
                 }
             }
             avatar.setSpeaking(CollectService.playingReply);
+            // 语音发送结果（发送中…/已送达 ✓/发送失败…/已过期丢弃）：
+            // CollectService 更新后界面立刻跟上，录音中不打断录音提示
+            if (recorder == null && tvStatus != null
+                    && CollectService.voiceResultText != null
+                    && CollectService.voiceResultAtMs > lastShownVoiceResultAt) {
+                lastShownVoiceResultAt = CollectService.voiceResultAtMs;
+                tvStatus.setText(CollectService.voiceResultText);
+            }
             ui.postDelayed(this, 100);
         }
     };
@@ -593,8 +602,16 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(tick);
         ui.post(tick);
         if (recorder == null && tvStatus != null) {
-            tvStatus.setText(CollectService.bleReadyForUi
-                    ? "蓝牙已连接" : "蓝牙未连接（走 WiFi）");
+            // 5 分钟内的发送结果优先显示（息屏期间送达/失败，亮屏能看到结果）
+            if (CollectService.voiceResultText != null
+                    && System.currentTimeMillis() - CollectService.voiceResultAtMs
+                            < 5 * 60 * 1000L) {
+                lastShownVoiceResultAt = CollectService.voiceResultAtMs;
+                tvStatus.setText(CollectService.voiceResultText);
+            } else {
+                tvStatus.setText(CollectService.bleReadyForUi
+                        ? "蓝牙已连接" : "蓝牙未连接（走 WiFi）");
+            }
         }
     }
 
@@ -766,7 +783,9 @@ public class MainActivity extends Activity {
             if (recFile.renameTo(queued)) {
                 Log.i(TAG, "record stop bytes=" + queued.length()
                         + " queued=" + queued.getName());
-                tvStatus.setText("已发送，Lisa 会回你");
+                // 入队不算送达：等网关 voice-ok 才显示“已送达 ✓”（CollectService）
+                CollectService.setVoiceResult("发送中…");
+                tvStatus.setText("发送中…");
             } else {
                 Log.e(TAG, "record rename fail " + name);
                 tvStatus.setText("发送失败，再说一次");

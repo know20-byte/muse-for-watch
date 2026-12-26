@@ -61,6 +61,19 @@ final class GatewayManager: NSObject, ObservableObject {
     private var voiceBuffer = Data()
     private var voiceFileName = ""
     private var isReceivingVoice = false
+    /// 分片诊断：累计分片数/开始与最近分片时间，定位“只收到 voiceStart
+    /// 后面分片断了”这类问题（2026-12-26 实测三条旧语音反复打转）。
+    private var voiceChunkCount = 0
+    private var voiceReceiveStartedAt: Date?
+    private var voiceLastChunkAt: Date?
+    /// 未收完超时：30 秒没新分片判定半截语音，丢弃并回 voice-fail。
+    private let voiceReceiveTimeout: TimeInterval = 30
+    /// 已成功上传服务器的语音文件名（持久化最近 50 个）：手表因 ack 丢失
+    /// 重试同一文件时直接回 voice-ok，不重复上传造成服务器重复入库。
+    private var uploadedVoiceNames: [String] = []
+    private let uploadedVoiceNamesDefaultsKey = "uploadedVoiceNames"
+    /// 正在上传的文件名：同一文件重复 voiceEnd 时不并发重复上传。
+    private var uploadingVoiceNames: Set<String> = []
     /// 防止异常流量把内存撑爆：单段语音上限 10 MB（m4a 语音远小于此）。
     private let maxVoiceBytes = 10 * 1024 * 1024
 
@@ -92,9 +105,12 @@ final class GatewayManager: NSObject, ObservableObject {
                 CBCentralManagerOptionShowPowerAlertKey: true
             ]
         )
+        uploadedVoiceNames = UserDefaults.standard
+            .stringArray(forKey: uploadedVoiceNamesDefaultsKey) ?? []
         // 前台定时拉取回复；后台定时器会被系统挂起，见类注释。
         pollTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             self?.checkLiveness()
+            self?.checkVoiceReceiveTimeout()
             self?.pollReply()
         }
         NotificationCenter.default.addObserver(
@@ -358,13 +374,65 @@ final class GatewayManager: NSObject, ObservableObject {
 
     // MARK: - 接收帧（手表 → 手机）
 
+    /// 回送语音送达结果给手表（复用 status 帧）：voice-ok:<文件名> =
+    /// 完整收到并成功上传服务器，手表收到才删队列文件；
+    /// voice-fail:<文件名> = 上传失败，手表保留文件退避重试。
+    private func sendVoiceResult(ok: Bool, name: String) {
+        guard !name.isEmpty else { return }
+        sendStatus((ok ? "voice-ok:" : "voice-fail:") + name)
+        log("已回送语音结果 \(ok ? "voice-ok" : "voice-fail")：\(name)")
+    }
+
+    private func resetVoiceReceive() {
+        voiceBuffer = Data()
+        voiceFileName = ""
+        isReceivingVoice = false
+        voiceChunkCount = 0
+        voiceReceiveStartedAt = nil
+        voiceLastChunkAt = nil
+    }
+
+    /// 半截语音超时：开始接收后 30 秒没新分片（或一直没分片），
+    /// 丢弃并回 voice-fail，让手表退避重试而不是无限等结果。
+    private func checkVoiceReceiveTimeout() {
+        guard isReceivingVoice else { return }
+        let lastActivity = voiceLastChunkAt ?? voiceReceiveStartedAt
+        guard let lastActivity,
+              Date().timeIntervalSince(lastActivity) > voiceReceiveTimeout else { return }
+        let name = voiceFileName
+        log("语音未收完超时：\(name) 已收 \(voiceBuffer.count) 字节/"
+            + "\(voiceChunkCount) 分片，\(Int(voiceReceiveTimeout)) 秒无新分片，丢弃")
+        resetVoiceReceive()
+        sendVoiceResult(ok: false, name: name)
+    }
+
     private func handleFrame(_ frame: BLEFrame) {
         lastFrameAt = Date()
+        // 非分片帧到达时先检查半截语音是否已超时（后台 Timer 不跑时的兜底）
+        if frame.type != .voiceChunk && frame.type != .voiceStart {
+            checkVoiceReceiveTimeout()
+        }
         switch frame.type {
         case .voiceStart:
+            let newName = frame.payloadString
+            if isReceivingVoice {
+                // 上一条没收完就被新 voiceStart 打断：记清断点；
+                // 不同文件名回 voice-fail 让手表退避，同一文件重发则
+                // 以新一轮为准，不回 fail 干扰正在进行的重试。
+                let prevName = voiceFileName
+                log("语音接收被新 voiceStart 打断：上一条 \(prevName) "
+                    + "已收 \(voiceBuffer.count) 字节/\(voiceChunkCount) 分片，"
+                    + "新一条 \(newName)")
+                if prevName != newName {
+                    sendVoiceResult(ok: false, name: prevName)
+                }
+            }
             voiceBuffer = Data()
-            voiceFileName = frame.payloadString
+            voiceFileName = newName
             isReceivingVoice = true
+            voiceChunkCount = 0
+            voiceReceiveStartedAt = Date()
+            voiceLastChunkAt = nil
             log("开始接收语音：\(voiceFileName.isEmpty ? "(无文件名)" : voiceFileName)")
 
         case .voiceChunk:
@@ -372,26 +440,38 @@ final class GatewayManager: NSObject, ObservableObject {
                 // 没收到 voiceStart 也先收下，避免整段语音丢失。
                 isReceivingVoice = true
                 voiceBuffer = Data()
+                voiceChunkCount = 0
+                voiceReceiveStartedAt = Date()
                 log("未收到 voiceStart，直接接收分片")
             }
             voiceBuffer.append(frame.payload)
+            voiceChunkCount += 1
+            voiceLastChunkAt = Date()
+            if voiceChunkCount == 1 || voiceChunkCount % 50 == 0 {
+                log("语音分片累计：\(voiceFileName) \(voiceBuffer.count) 字节/"
+                    + "\(voiceChunkCount) 分片")
+            }
             if voiceBuffer.count > maxVoiceBytes {
-                log("语音超过 \(maxVoiceBytes / 1024 / 1024) MB 上限，丢弃")
-                voiceBuffer = Data()
-                isReceivingVoice = false
+                let name = voiceFileName
+                log("语音超过 \(maxVoiceBytes / 1024 / 1024) MB 上限，丢弃：\(name)")
+                resetVoiceReceive()
+                sendVoiceResult(ok: false, name: name)
             }
 
         case .voiceEnd:
             let data = voiceBuffer
             let name = voiceFileName
-            voiceBuffer = Data()
-            voiceFileName = ""
-            isReceivingVoice = false
+            let chunks = voiceChunkCount
+            let elapsed = voiceReceiveStartedAt
+                .map { Date().timeIntervalSince($0) } ?? 0
+            resetVoiceReceive()
             if data.isEmpty {
-                log("收到 voiceEnd 但语音为空，忽略")
+                log("收到 voiceEnd 但语音为空：\(name)，回 voice-fail")
+                sendVoiceResult(ok: false, name: name)
             } else {
-                log("语音接收完成：\(name) \(data.count) 字节，开始上传")
-                uploadVoice(data)
+                log("语音接收完成：\(name) \(data.count) 字节/\(chunks) 分片，"
+                    + "耗时 \(String(format: "%.1f", elapsed)) 秒，开始上传")
+                uploadVoice(data, name: name)
             }
 
         case .ack:
@@ -418,29 +498,59 @@ final class GatewayManager: NSObject, ObservableObject {
 
     // MARK: - 服务器转发
 
-    private func uploadVoice(_ data: Data) {
-        guard ServerClient.isConfigured else {
-            log("未设置服务器地址，语音未上传（\(data.count) 字节已丢弃）")
+    private func uploadVoice(_ data: Data, name: String) {
+        // 去重：同一文件名已成功上传过（手表没收到 voice-ok 又重试），
+        // 直接回 voice-ok，不重复上传造成服务器重复入库。
+        if !name.isEmpty && uploadedVoiceNames.contains(name) {
+            log("语音已上传过，去重直接回 voice-ok：\(name)")
+            sendVoiceResult(ok: true, name: name)
             return
         }
+        if !name.isEmpty && uploadingVoiceNames.contains(name) {
+            log("语音正在上传中，忽略重复 voiceEnd：\(name)")
+            return
+        }
+        guard ServerClient.isConfigured else {
+            log("未设置服务器地址，语音未上传：\(name)（\(data.count) 字节）")
+            sendVoiceResult(ok: false, name: name)
+            return
+        }
+        if !name.isEmpty { uploadingVoiceNames.insert(name) }
         let baseURL = ServerClient.configuredBaseURL
         let token = ServerClient.configuredToken
         let backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "uploadVoice")
         Task { [weak self] in
             do {
-                try await ServerClient.uploadVoice(data, baseURL: baseURL, token: token)
+                try await ServerClient.uploadVoice(data, name: name,
+                                                   baseURL: baseURL, token: token)
                 await MainActor.run { [weak self] in
-                    self?.log("语音上传成功")
+                    guard let self else { return }
+                    self.uploadingVoiceNames.remove(name)
+                    if !name.isEmpty {
+                        self.uploadedVoiceNames.removeAll { $0 == name }
+                        self.uploadedVoiceNames.append(name)
+                        if self.uploadedVoiceNames.count > 50 {
+                            self.uploadedVoiceNames.removeFirst(
+                                self.uploadedVoiceNames.count - 50)
+                        }
+                        UserDefaults.standard.set(self.uploadedVoiceNames,
+                            forKey: self.uploadedVoiceNamesDefaultsKey)
+                    }
+                    self.log("语音上传成功：\(name)")
+                    self.sendVoiceResult(ok: true, name: name)
                     // 回复可能需要生成时间：立即拉一次，5 秒后再拉一次，
                     // 之后靠 15 秒定时器 / 手表 ping 继续拉。
-                    self?.pollReply()
+                    self.pollReply()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
                         self?.pollReply()
                     }
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    self?.log("语音上传失败：\(error.localizedDescription)")
+                    guard let self else { return }
+                    self.uploadingVoiceNames.remove(name)
+                    self.log("语音上传失败：\(name) \(error.localizedDescription)")
+                    self.sendVoiceResult(ok: false, name: name)
                 }
             }
             if backgroundTask != .invalid {
@@ -630,6 +740,11 @@ extension GatewayManager: CBCentralManagerDelegate {
     ) {
         let reason = error?.localizedDescription ?? "正常断开"
         log("手表已断开（\(reason)），自动重连中")
+        if isReceivingVoice {
+            log("断开时语音未收完：\(voiceFileName) 已收 \(voiceBuffer.count) 字节/"
+                + "\(voiceChunkCount) 分片，丢弃半截")
+            resetVoiceReceive()
+        }
         writeWatchdog?.invalidate()
         txCharacteristic = nil
         rxCharacteristic = nil

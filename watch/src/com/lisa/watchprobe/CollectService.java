@@ -47,6 +47,31 @@ public class CollectService extends Service {
     private final java.util.concurrent.atomic.AtomicBoolean uploading =
             new java.util.concurrent.atomic.AtomicBoolean(false);
 
+    // ---- 语音发送结果（端到端反馈，2026-12-26 用户要求）----
+    // 录音入队只显示“发送中…”；手机网关完整收到并成功上传服务器后回
+    // status 帧 "voice-ok:<文件名>"，手表收到才删队列文件并显示“已送达 ✓”；
+    // 上传失败回 "voice-fail:<文件名>"，显示失败并保留文件退避重试。
+    // 界面读 voiceResultText/voiceResultAtMs 显示最近一次结果（息屏回来也看得到）。
+    public static volatile String voiceResultText = null;
+    public static volatile long voiceResultAtMs = 0;
+    // 队列语音时效：超过 15 分钟丢弃（昨晚的话今早送到只会驴唇不对马嘴，
+    // 还堵队列反复重试，2026-12-26 实测 queue=3 三条旧语音刷屏）。
+    private static final long VOICE_TTL_MS = 15 * 60 * 1000L;
+    // 同一文件失败退避：至少间隔 60 秒再重试，不每轮轮询刷一遍。
+    private static final long VOICE_RETRY_BACKOFF_MS = 60 * 1000L;
+    // 等网关 voice-ok/voice-fail 的上限：分帧发完后网关还要上传服务器，
+    // 给足 90 秒；超时按失败保留文件（网关按文件名去重，重试不会重复入库）。
+    private static final long VOICE_RESULT_TIMEOUT_MS = 90 * 1000L;
+    // 等待结果的登记表：文件名 -> [latch, 结果(Boolean)]，发送前登记防竞态
+    private final java.util.Map<String, Object[]> voiceResultWaiters =
+            new java.util.concurrent.ConcurrentHashMap<String, Object[]>();
+
+    static void setVoiceResult(String text) {
+        voiceResultText = text;
+        voiceResultAtMs = System.currentTimeMillis();
+        Log.i(TAG, "voice result: " + text);
+    }
+
     // ---- 息屏 WakeLock ----
     // 实测（2026-12-25）：息屏后 CPU 睡眠会暂停上传线程与 BleServer 主线程
     // Handler 看门狗，语音卡在队列、回复不朗读/不 ack。语音上传全程、收到
@@ -343,8 +368,20 @@ public class CollectService extends Service {
         }
 
         @Override public void onBleStatus(String status) {
-            // 网关连接就绪会发 status "gateway ready"：借机补发积压语音与欠的 ack
             Log.i(TAG, "ble status from phone: " + status);
+            // 语音送达结果：voice-ok:<文件名> = 网关已完整收到并成功上传服务器，
+            // 这时才删队列文件；voice-fail:<文件名> = 上传失败，保留文件退避重试。
+            // 这两类不要顺手触发 uploadVoiceQueue（失败立刻重试会刷屏）。
+            if (status != null && status.startsWith("voice-ok:")) {
+                onVoiceResult(status.substring("voice-ok:".length()).trim(), true);
+                return;
+            }
+            if (status != null && status.startsWith("voice-fail:")) {
+                onVoiceResult(status.substring("voice-fail:".length()).trim(), false);
+                return;
+            }
+            // 网关连接就绪会发 status "gateway ready"、ping 回 "pong"：
+            // 借机补发积压语音与欠的 ack
             retryPendingAck();
             uploadVoiceQueue();
         }
@@ -488,6 +525,106 @@ public class CollectService extends Service {
         return d;
     }
 
+    // 网关回送的语音结果：成功删文件+清退避+界面“已送达 ✓”；
+    // 失败保留文件+记退避+界面“发送失败，已保留稍后重试”。
+    // 结果可能在等待超时之后才到（上传慢/ack 迟到），照样处理：
+    // 成功就删文件，避免下一轮把已入库的语音再发一遍。
+    private void onVoiceResult(String name, boolean ok) {
+        if (name == null || name.length() == 0) return;
+        Object[] waiter = voiceResultWaiters.get(name);
+        if (waiter != null) {
+            waiter[1] = ok;
+            ((java.util.concurrent.CountDownLatch) waiter[0]).countDown();
+        }
+        if (ok) {
+            boolean deleted = deleteQueuedVoice(name);
+            clearVoiceBackoff(name);
+            Log.i(TAG, "voice-ok " + name + " deleted=" + deleted);
+            setVoiceResult("已送达 ✓");
+        } else {
+            markVoiceBackoff(name);
+            Log.i(TAG, "voice-fail " + name + " kept, retry after backoff");
+            setVoiceResult("发送失败，已保留稍后重试");
+        }
+    }
+
+    // 按文件名删队列文件（内部+外部队列目录都找）；只认 basename 防路径穿越
+    private boolean deleteQueuedVoice(String name) {
+        String base = new File(name).getName();
+        boolean deleted = false;
+        File f = new File(voiceQueueDir(this), base);
+        if (f.exists()) deleted = f.delete() || deleted;
+        File ext = getExternalFilesDir(null);
+        if (ext != null) {
+            File ef = new File(new File(ext, "voice-queue"), base);
+            if (ef.exists()) deleted = ef.delete() || deleted;
+        }
+        return deleted;
+    }
+
+    // 语音年龄：优先解析文件名开头的毫秒时间戳（录制时刻），
+    // 解析不了用文件修改时间。返回 -1 表示无法判定（不丢弃）。
+    private static long voiceAgeMs(File f) {
+        String name = f.getName();
+        int dash = name.indexOf('-');
+        if (dash > 0) {
+            try {
+                long ts = Long.parseLong(name.substring(0, dash));
+                if (ts > 1000000000000L) return System.currentTimeMillis() - ts;
+            } catch (Exception ignored) {}
+        }
+        long mtime = f.lastModified();
+        return mtime > 0 ? System.currentTimeMillis() - mtime : -1;
+    }
+
+    // 失败退避持久化（进程被杀重启也不丢）：prefs 里存 "文件名=下次可重试时刻"
+    private long voiceRetryNotBefore(String name) {
+        String s = Store.prefs(this).getString("voiceRetryNotBefore", "");
+        for (String part : s.split("\n")) {
+            int eq = part.lastIndexOf('=');
+            if (eq > 0 && part.substring(0, eq).equals(name)) {
+                try { return Long.parseLong(part.substring(eq + 1)); }
+                catch (Exception ignored) { return 0; }
+            }
+        }
+        return 0;
+    }
+
+    private void markVoiceBackoff(String name) {
+        long until = System.currentTimeMillis() + VOICE_RETRY_BACKOFF_MS;
+        java.util.List<String> keep = new java.util.ArrayList<String>();
+        String s = Store.prefs(this).getString("voiceRetryNotBefore", "");
+        for (String part : s.split("\n")) {
+            int eq = part.lastIndexOf('=');
+            if (eq <= 0 || part.substring(0, eq).equals(name)) continue;
+            try {
+                // 顺手清掉已过期的退避记录，避免 prefs 无限长
+                if (Long.parseLong(part.substring(eq + 1)) > System.currentTimeMillis()) {
+                    keep.add(part);
+                }
+            } catch (Exception ignored) {}
+        }
+        keep.add(name + "=" + until);
+        StringBuilder sb = new StringBuilder();
+        for (String p : keep) sb.append(p).append('\n');
+        Store.prefs(this).edit().putString("voiceRetryNotBefore", sb.toString()).apply();
+        Log.i(TAG, "voice backoff " + name + " retry not before +" 
+                + (VOICE_RETRY_BACKOFF_MS / 1000) + "s");
+    }
+
+    private void clearVoiceBackoff(String name) {
+        String s = Store.prefs(this).getString("voiceRetryNotBefore", "");
+        if (!s.contains(name)) return;
+        StringBuilder sb = new StringBuilder();
+        for (String part : s.split("\n")) {
+            int eq = part.lastIndexOf('=');
+            if (eq > 0 && !part.substring(0, eq).equals(name)) {
+                sb.append(part).append('\n');
+            }
+        }
+        Store.prefs(this).edit().putString("voiceRetryNotBefore", sb.toString()).apply();
+    }
+
     private void uploadVoiceQueue() {
         // 防并发：20 秒循环/闹钟/录音完成/BLE 连上都会触发，同一文件不能发两遍
         if (!uploading.compareAndSet(false, true)) return;
@@ -507,6 +644,24 @@ public class CollectService extends Service {
                 }
                 for (File f : files) {
                     acquireUploadWakeLock(); // 每条刷新 3 分钟上限，队列长也不中途睡
+                    // 时效：超过 15 分钟的语音丢弃并给出结果，不再无限重试
+                    long ageMs = voiceAgeMs(f);
+                    if (ageMs > VOICE_TTL_MS) {
+                        Log.i(TAG, "voice expired, discard " + f.getName()
+                                + " ageMin=" + (ageMs / 60000));
+                        f.delete();
+                        clearVoiceBackoff(f.getName());
+                        setVoiceResult("已过期丢弃");
+                        continue;
+                    }
+                    // 退避：失败后至少间隔 60 秒再重试同一条
+                    long notBefore = voiceRetryNotBefore(f.getName());
+                    long nowMs = System.currentTimeMillis();
+                    if (notBefore > nowMs) {
+                        Log.i(TAG, "voice backoff skip " + f.getName()
+                                + " retryInSec=" + ((notBefore - nowMs) / 1000));
+                        continue;
+                    }
                     if (f.length() < 1000) {
                         Log.i(TAG, "voice file too small (mic permission?), delete " + f.getName());
                         f.delete();
@@ -522,18 +677,53 @@ public class CollectService extends Service {
                         continue;
                     }
                     // BLE 已连接优先走蓝牙（省 WiFi/热点电）；失败回退 HTTP，
-                    // 手机端收到半截语音因无 voiceEnd 应丢弃，不会与 HTTP 重复入库
+                    // 手机端收到半截语音因无 voiceEnd 应丢弃，不会与 HTTP 重复入库。
+                    // 端到端结果：BLE 分帧发完不算成功，必须等网关 voice-ok
+                    // （网关完整收到并成功上传服务器）才删文件显示“已送达 ✓”；
+                    // voice-fail/超时保留文件退避重试。HTTP 直传成功即服务器
+                    // 已收到，同样算送达。
+                    setVoiceResult("发送中…");
                     boolean sent = false;
                     if (ble != null && ble.isReady()) {
-                        sent = ble.sendVoiceFile(f);
-                        if (!sent) Log.i(TAG, "ble voice send failed, fallback http " + f.getName());
+                        Object[] waiter = new Object[]{
+                                new java.util.concurrent.CountDownLatch(1), null};
+                        voiceResultWaiters.put(f.getName(), waiter);
+                        boolean framesSent = ble.sendVoiceFile(f);
+                        if (framesSent) {
+                            acquireUploadWakeLock(); // 等结果期间别让 CPU 睡过去
+                            Log.i(TAG, "ble frames sent, waiting voice result "
+                                    + f.getName());
+                            try {
+                                boolean answered = ((java.util.concurrent.CountDownLatch)
+                                        waiter[0]).await(VOICE_RESULT_TIMEOUT_MS,
+                                        java.util.concurrent.TimeUnit.MILLISECONDS);
+                                if (answered && Boolean.TRUE.equals(waiter[1])) {
+                                    sent = true;
+                                } else if (answered) {
+                                    Log.i(TAG, "gateway voice-fail " + f.getName());
+                                } else {
+                                    Log.e(TAG, "voice result timeout "
+                                            + (VOICE_RESULT_TIMEOUT_MS / 1000)
+                                            + "s " + f.getName());
+                                }
+                            } catch (InterruptedException e) {
+                                Log.e(TAG, "voice result wait interrupted " + f.getName());
+                            }
+                        } else {
+                            Log.i(TAG, "ble voice send failed, fallback http " + f.getName());
+                        }
+                        voiceResultWaiters.remove(f.getName());
                     }
                     if (!sent) sent = uploadOneVoice(f);
                     if (sent) {
                         f.delete();
-                        Log.i(TAG, "voice sent+deleted " + f.getName());
+                        clearVoiceBackoff(f.getName());
+                        Log.i(TAG, "voice delivered+deleted " + f.getName());
+                        setVoiceResult("已送达 ✓");
                     } else {
+                        markVoiceBackoff(f.getName());
                         Log.i(TAG, "voice send failed, keep queued " + f.getName());
+                        setVoiceResult("发送失败，已保留稍后重试");
                     }
                 }
               } finally {

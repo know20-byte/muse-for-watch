@@ -26,7 +26,9 @@ enum FrameType: UInt8 {
     case replyEnd = 5     // payload = UTF-8 replyId（手机 → 手表），手表据此回 ack
     case ack = 6          // payload = UTF-8 replyId（手表 → 手机）
     case ping = 7         // payload 为空（手表 → 手机）
-    case status = 8       // payload = UTF-8 状态文字（双向）
+    case status = 8       // payload = UTF-8 状态文字（双向）；含语音送达结果
+                          // "voice-ok:<文件名>"/"voice-fail:<文件名>"（手机 → 手表，
+                          // 网关完整收到并成功上传服务器才回 ok，手表收到才删队列）
 }
 
 struct BLEFrame {

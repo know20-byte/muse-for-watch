@@ -47,6 +47,9 @@ import java.util.concurrent.TimeUnit;
 //         3=voiceEnd(空)                    4=replyTextChunk(回复文字 UTF-8 字节，可切断多字节字符)
 //         5=replyEnd(payload=UTF-8 replyId，可为空)
 //         6=ack(payload=UTF-8 replyId)      7=ping(空)  8=status(UTF-8 状态串)
+//   status 串约定：手表→手机 "ok queue=N"；手机→手表 "gateway ready"/"pong"，
+//   以及语音送达结果 "voice-ok:<文件名>"（网关完整收到并成功上传服务器，
+//   手表收到才删队列文件）/ "voice-fail:<文件名>"（上传失败，保留退避重试）。
 //   seq 由发送方逐帧递增（16 位回绕），接收方只做丢帧日志，不重排（BLE 本身有序可靠）。
 //
 // 流控：同一时刻只发一帧 notify，等 onNotificationSent 回调再发下一帧，
@@ -542,9 +545,14 @@ public class BleServer {
             txChar.setValue(f.data);
             ok = server.notifyCharacteristicChanged(dev, txChar, false);
         } catch (Exception e) {
-            Log.e(TAG, "notify fail: " + e);
+            Log.e(TAG, "notify exception type=" + (f.data[0] & 0xFF)
+                    + " frameLen=" + f.data.length + " mtu=" + mtu + " err=" + e);
         }
         if (!ok) {
+            // 诊断：分片断点定位靠这行（type/帧长/mtu/重试次数）
+            Log.e(TAG, "notify returned false type=" + (f.data[0] & 0xFF)
+                    + " frameLen=" + f.data.length + " mtu=" + mtu
+                    + " retries=" + f.retries + " ready=" + isReady());
             // 栈忙/未订阅：放回队首延迟重试，超过上限判定失败
             synchronized (lock) {
                 if (inFlight == f) inFlight = null;
@@ -570,7 +578,10 @@ public class BleServer {
                 synchronized (lock) {
                     if (inFlight == sent && inFlightGen == sentGen) {
                         Log.e(TAG, "notification timeout, fail frame type="
-                                + (sent.data[0] & 0xFF));
+                                + (sent.data[0] & 0xFF)
+                                + " frameLen=" + sent.data.length + " mtu=" + mtu
+                                + " jobRemaining="
+                                + (sent.job == null ? -1 : sent.job.remaining));
                         inFlight = null;
                         failFrameLocked(sent);
                         if (++notifyTimeoutStreak >= 3) {
@@ -628,8 +639,10 @@ public class BleServer {
     }
 
     // 同步发送一个录音文件（阻塞调用线程，须在后台线程调用）。
-    // 成功 = voiceStart/全部 chunk/voiceEnd 均已 notify 发出；失败返回 false，
-    // 调用方保留文件走 HTTP 回退（手机端收到半截语音时因无 voiceEnd 应丢弃）。
+    // 返回 true 只代表 voiceStart/全部 chunk/voiceEnd 均已 notify 发出，
+    // 不代表送达：调用方还要等网关 status "voice-ok:<文件名>" 才删文件；
+    // 失败返回 false，调用方保留文件走 HTTP 回退/退避重试
+    // （手机端收到半截语音时因无 voiceEnd 应丢弃并回 voice-fail）。
     public boolean sendVoiceFile(File file) {
         if (!isReady()) return false;
         // 等 MTU 协商（iOS central 连接后会自动发起）：MTU=23 时每帧只能带 15 字节
@@ -664,6 +677,7 @@ public class BleServer {
         frames.add(jobFrame(TYPE_VOICE_END, new byte[0], 0, 0, job));
         job.remaining = frames.size();
 
+        long sendStartMs = System.currentTimeMillis();
         Log.i(TAG, "ble send voice " + file.getName() + " bytes=" + bytes.length
                 + " frames=" + frames.size() + " mtu=" + mtu + " payload=" + payloadSize);
         synchronized (lock) {
@@ -679,7 +693,10 @@ public class BleServer {
             finished = false;
         }
         if (!finished) {
-            Log.e(TAG, "ble send voice timeout " + file.getName());
+            Log.e(TAG, "ble send voice timeout " + file.getName()
+                    + " frames=" + frames.size() + " remaining=" + job.remaining
+                    + " mtu=" + mtu + " payload=" + payloadSize
+                    + " elapsedMs=" + (System.currentTimeMillis() - sendStartMs));
             synchronized (lock) {
                 if (inFlight != null && inFlight.job == job) {
                     inFlight = null;
@@ -691,7 +708,10 @@ public class BleServer {
             return false;
         }
         boolean ok = !job.failed;
-        Log.i(TAG, "ble send voice " + (ok ? "ok " : "failed ") + file.getName());
+        Log.i(TAG, "ble send voice frames " + (ok ? "sent " : "failed ") + file.getName()
+                + " frames=" + frames.size() + " remaining=" + job.remaining
+                + " mtu=" + mtu + " payload=" + payloadSize
+                + " elapsedMs=" + (System.currentTimeMillis() - sendStartMs));
         return ok;
     }
 
@@ -848,9 +868,16 @@ public class BleServer {
                             done.job.done.countDown();
                         }
                     } else {
-                        Log.e(TAG, "notification sent status=" + status);
+                        Log.e(TAG, "notification sent status=" + status
+                                + " type=" + (done.data[0] & 0xFF)
+                                + " frameLen=" + done.data.length + " mtu=" + mtu
+                                + " jobRemaining=" + done.job.remaining);
                         failFrameLocked(done);
                     }
+                } else if (done != null && status != BluetoothGatt.GATT_SUCCESS) {
+                    Log.e(TAG, "notification sent status=" + status
+                            + " type=" + (done.data[0] & 0xFF)
+                            + " frameLen=" + done.data.length + " mtu=" + mtu);
                 }
             }
             if (done != null && done.ackId != null
