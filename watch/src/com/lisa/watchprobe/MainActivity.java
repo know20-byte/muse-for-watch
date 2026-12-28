@@ -19,7 +19,7 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
-// Lisa手表界面 v2.9.4：第一页全屏 Muse 默认头像 Jolly（模仿官方 Muse 手表界面：
+// Lisa手表界面 v2.9.6：第一页全屏 Muse 默认头像 Jolly（模仿官方 Muse 手表界面：
 // 大头像、右上角时间、底部电话/消息/麦克风三图标），待机呼吸、录音波纹随音量、
 // 录音大号秒数计时牌、朗读可点 X/点头像打断。
 // 交互不变：按住麦克风说话、左滑（或点消息图标）看历史。回复接收/朗读由

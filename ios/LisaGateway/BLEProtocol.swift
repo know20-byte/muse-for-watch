@@ -7,6 +7,14 @@ import Foundation
 /// 单帧 payload 上限 180 字节（加上 5 字节帧头共 185 字节，
 /// 在 iOS 协商出的常见 MTU 之内；write with response 时 CoreBluetooth
 /// 对超长写入也会自动走 long write）。
+///
+/// 控制帧分片（网关 1.3.2 / 手表 2.9.6，P0）：手表→手机的
+/// voiceStart/ack/status 按当前 MTU 切分，整帧 ≤ mtu-3（MTU=23 时
+/// payload ≤15 字节）。type 字节高位 0x80 置位 = 本逻辑帧还有后续
+/// 分片，两比特状态机：首片 0x80、中间片 0xC0、末片 0x40。
+/// 向后兼容：旧手表从不置位，
+/// 帧按单帧直接处理；MTU 足够大时新表也不分片，帧与旧版一致。
+/// 手机→手表方向暂不分片，仍靠 long write + 手表 preparedBuf 拼装。
 enum BLEProtocol {
     static let serviceUUID = CBUUID(string: "4C495341-0001-4000-8000-000000000001")
     /// 手表 → 手机，notify。
@@ -16,6 +24,11 @@ enum BLEProtocol {
 
     static let maxPayloadLength = 180
     static let headerLength = 5
+    /// type 高位分片标志：还有后续分片。
+    static let moreFragmentsFlag: UInt8 = 0x80
+    /// type 次高位标志：中间片/末片置位（首片仅 0x80、中间片 0xC0、
+    /// 末片仅 0x40、未分片两标志皆清零）。
+    static let fragmentFlag: UInt8 = 0x40
 }
 
 enum FrameType: UInt8 {
@@ -35,12 +48,18 @@ struct BLEFrame {
     let type: FrameType
     let seq: UInt16
     let payload: Data
+    /// 本逻辑帧还有后续分片（type 0x80 标志）。手机→手表方向恒为 false。
+    var moreFragments: Bool = false
+    /// 中间片/末片标志（type 0x40）；首片为 moreFragments 且此为 false。
+    var isFragment: Bool = false
 
     /// 编码为一帧。调用方保证 payload 不超过 `BLEProtocol.maxPayloadLength`。
     func encoded() -> Data {
         var data = Data()
         data.reserveCapacity(BLEProtocol.headerLength + payload.count)
-        data.append(type.rawValue)
+        data.append(type.rawValue
+            | (moreFragments ? BLEProtocol.moreFragmentsFlag : 0)
+            | (isFragment ? BLEProtocol.fragmentFlag : 0))
         data.append(UInt8(seq >> 8))
         data.append(UInt8(seq & 0x00FF))
         let length = UInt16(payload.count)
@@ -55,12 +74,17 @@ struct BLEFrame {
     static func decode(_ data: Data) -> BLEFrame? {
         guard data.count >= BLEProtocol.headerLength else { return nil }
         let bytes = [UInt8](data)
-        guard let type = FrameType(rawValue: bytes[0]) else { return nil }
+        let moreFragments = bytes[0] & BLEProtocol.moreFragmentsFlag != 0
+        let isFragment = bytes[0] & BLEProtocol.fragmentFlag != 0
+        guard let type = FrameType(
+            rawValue: bytes[0] & ~(BLEProtocol.moreFragmentsFlag
+                | BLEProtocol.fragmentFlag)) else { return nil }
         let seq = (UInt16(bytes[1]) << 8) | UInt16(bytes[2])
         let length = Int((UInt16(bytes[3]) << 8) | UInt16(bytes[4]))
         guard data.count >= BLEProtocol.headerLength + length else { return nil }
         let payload = data.subdata(in: BLEProtocol.headerLength..<(BLEProtocol.headerLength + length))
-        return BLEFrame(type: type, seq: seq, payload: payload)
+        return BLEFrame(type: type, seq: seq, payload: payload,
+                        moreFragments: moreFragments, isFragment: isFragment)
     }
 
     var payloadString: String {

@@ -55,6 +55,21 @@ final class GatewayManager: NSObject, ObservableObject {
     /// 长时间无帧 = 僵尸连接（手表进程重启后 iOS 还以为连着），主动断开重连。
     private var lastFrameAt: Date?
     private let livenessTimeout: TimeInterval = 100
+    /// 控制帧分片重组缓冲（按 type 分开：控制队列优先于语音队列，
+    /// ack/status 分片可能插在 voiceStart 分片之间，不能共用一个缓冲）。
+    /// 旧手表不分片，此表恒空、帧直通 handleFrame。
+    private var fragmentBuffers: [FrameType: Data] = [:]
+    /// 各 type 上一分片的 seq：同组分片建帧时 seq 连续，若新分片 seq
+    /// 与上一片不连续，说明上一逻辑帧中途被手表放弃（重试耗尽清组），
+    /// 已攒半截缓冲必须丢弃，不能拼到新帧上。
+    private var fragmentLastSeq: [FrameType: UInt16] = [:]
+    /// 重组后逻辑帧 payload 上限（手表控制帧上限 1024，留余量防异常流量）。
+    private let maxFragmentedPayload = 4096
+    /// 上一物理帧 seq：手表 notify 失败会同帧同 seq 退避重试，
+    /// 紧邻重复帧在此去重，避免 chunk 重复拼装/ack 重复触发。
+    /// 正常帧 seq 逐帧递增，紧邻同 seq 只可能是重试；断开/重连时清零，
+    /// 避免手表进程重启 seq 归零被误判重复。
+    private var lastRxSeq: UInt16?
 
     // MARK: - 语音接收
 
@@ -254,6 +269,10 @@ final class GatewayManager: NSObject, ObservableObject {
     }
 
     private func handleConnected(_ peripheral: CBPeripheral) {
+        // 新连接：清分片重组/seq 去重状态（手表可能已重启、seq 归零）
+        fragmentBuffers.removeAll()
+        fragmentLastSeq.removeAll()
+        lastRxSeq = nil
         connectionStateText = "已连接，查找服务…"
         peripheral.discoverServices([BLEProtocol.serviceUUID])
         startDiscoveryWatchdog(peripheral)
@@ -415,6 +434,72 @@ final class GatewayManager: NSObject, ObservableObject {
             + "\(voiceChunkCount) 分片，\(Int(voiceReceiveTimeout)) 秒无新分片，丢弃")
         resetVoiceReceive()
         sendVoiceResult(ok: false, name: name)
+    }
+
+    /// 物理帧入口：seq 去重 + 控制帧分片重组，拼完整的逻辑帧才进
+    /// handleFrame。非最后一片只攒缓冲、不触发任何业务处理
+    /// （半截 voiceStart/ack/status 不能被当完整帧执行）。
+    private func handleRawFrame(_ frame: BLEFrame) {
+        lastFrameAt = Date()
+        if frame.seq == lastRxSeq {
+            log("收到重复帧 seq=\(frame.seq) type=\(frame.type.rawValue)（手表重试），忽略")
+            return
+        }
+        lastRxSeq = frame.seq
+        // 未分片帧（旧手表全部帧、新表 MTU 足够大时）直通；若同 type
+        // 还攒着上一逻辑帧半截缓冲，说明它已被手表放弃，丢弃不误拼。
+        guard frame.moreFragments || frame.isFragment else {
+            if let stale = fragmentBuffers[frame.type], !stale.isEmpty {
+                log("丢弃半截分片缓冲 type=\(frame.type.rawValue) \(stale.count) 字节")
+                fragmentBuffers[frame.type] = nil
+                fragmentLastSeq[frame.type] = nil
+            }
+            handleFrame(frame)
+            return
+        }
+        var buffer = fragmentBuffers[frame.type] ?? Data()
+        // 首片（0x80 且非 0x40）无条件重置缓冲：上一逻辑帧若被放弃，
+        // 其半截缓冲绝不拼到新帧上。中间片再靠 seq 连续性兜底校验。
+        if frame.moreFragments, !frame.isFragment, !buffer.isEmpty {
+            log("首片到达，丢弃上一逻辑帧半截缓冲 type=\(frame.type.rawValue)"
+                + " \(buffer.count) 字节")
+            buffer = Data()
+        }
+        if !buffer.isEmpty,
+           let lastSeq = fragmentLastSeq[frame.type],
+           frame.seq != lastSeq &+ 1 {
+            log("分片 seq 不连续 type=\(frame.type.rawValue) last=\(lastSeq)"
+                + " now=\(frame.seq)，丢弃上一逻辑帧半截缓冲 \(buffer.count) 字节")
+            buffer = Data()
+        }
+        // 中间片到达但无缓冲：首片已丢/被放弃，从中间开始攒必然拼错，
+        // 整组丢弃（后续中间片同理、末片无缓冲亦丢）。
+        if frame.moreFragments, frame.isFragment, buffer.isEmpty {
+            log("收到无前置分片的中间片 type=\(frame.type.rawValue)，丢弃")
+            return
+        }
+        // 末片到达但无缓冲：前面的分片全丢了，半截 payload 不能当
+        // 完整逻辑帧执行（如缺前半的 ack id），如实丢弃。
+        if !frame.moreFragments, buffer.isEmpty {
+            log("收到无前置分片的末片 type=\(frame.type.rawValue)，丢弃")
+            return
+        }
+        buffer.append(frame.payload)
+        if buffer.count > maxFragmentedPayload {
+            fragmentBuffers[frame.type] = nil
+            fragmentLastSeq[frame.type] = nil
+            log("分片重组超上限 type=\(frame.type.rawValue) \(buffer.count) 字节，丢弃")
+            return
+        }
+        if frame.moreFragments {
+            fragmentBuffers[frame.type] = buffer
+            fragmentLastSeq[frame.type] = frame.seq
+            return
+        }
+        fragmentBuffers[frame.type] = nil
+        fragmentLastSeq[frame.type] = nil
+        log("分片重组完成 type=\(frame.type.rawValue) payload=\(buffer.count) 字节")
+        handleFrame(BLEFrame(type: frame.type, seq: frame.seq, payload: buffer))
     }
 
     private func handleFrame(_ frame: BLEFrame) {
@@ -761,6 +846,10 @@ extension GatewayManager: CBCentralManagerDelegate {
         rxCharacteristic = nil
         writeQueue.removeAll()
         isWriting = false
+        // 半截分片随连接作废，不能拼到重连后的新帧上
+        fragmentBuffers.removeAll()
+        fragmentLastSeq.removeAll()
+        lastRxSeq = nil
         // 断线前排队的回复帧可能没送达，清掉发送时间，
         // 重连后拉取到同一回复时会立即重发（手表按 replyId 去重）。
         pendingReplySentAt = nil
@@ -854,7 +943,7 @@ extension GatewayManager: CBPeripheralDelegate {
             log("收到无法解析的帧（\(data.count) 字节），忽略")
             return
         }
-        handleFrame(frame)
+        handleRawFrame(frame)
     }
 
     func peripheral(

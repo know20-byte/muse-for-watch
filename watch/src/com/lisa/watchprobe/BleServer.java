@@ -52,8 +52,19 @@ import java.util.concurrent.TimeUnit;
 //   手表收到才删队列文件）/ "voice-fail:<文件名>"（上传失败，保留退避重试）。
 //   seq 由发送方逐帧递增（16 位回绕），接收方只做丢帧日志，不重排（BLE 本身有序可靠）。
 //
+// 控制帧分片（v2.9.6，P0）：voiceStart/ack/status 的 payload 按当前 MTU
+// 切分，保证整帧 ≤ mtu-3（ATT 有效载荷）；MTU=23 时每帧 payload ≤15 字节，
+// 此前 voiceStart 帧（5+约23 字节）直接超限。分片标志借 type 字节高位：
+// 两比特状态机：首片 0x80、中间片 0xC0、末片 0x40、未分片 0x00。
+// 兼容性：MTU 足够大时不分片、标志恒清零，帧与旧版逐字节一致；只有
+// MTU 小到旧格式本来就发不出去时才出现带标志的分片，新网关按 type
+// 分别重组、旧网关会忽略未知 type（那种 MTU 下旧版同样发不通）。
+// 网关→手表方向暂不分片，仍靠 write with response 长写 + preparedBuf 拼装。
+//
 // 流控：同一时刻只发一帧 notify，等 onNotificationSent 回调再发下一帧，
 // 避免小内存手表上蓝牙栈队列溢出丢帧。ack/status 走控制队列，优先于语音帧。
+// onNotificationSent status≠0（含 143 GATT_CONGESTED）不再整 job 判失败：
+// 同一帧（相同 seq）退避重试，见 onNotificationSent 处语义注释。
 public class BleServer {
     private static final String TAG = "LisaBle";
 
@@ -77,8 +88,24 @@ public class BleServer {
 
     public static final int MAX_PAYLOAD = 180;
     private static final int HEADER_LEN = 5;
+    // type 字节高位标志（见类头协议注释）：
+    // 两比特状态机：首片 0x80、中间片 0xC0、末片 0x40、未分片 0x00，
+    // 接收端据此明确区分首/中/末/未分片，半截缓冲不会误拼到下一逻辑帧。
+    private static final int TYPE_MORE_FLAG = 0x80;
+    private static final int TYPE_FRAGMENT_FLAG = 0x40;
+    // 控制帧（ack/status）逻辑 payload 上限：分片后可超过单帧 180，
+    // 但仍设上限防异常长串占满队列；网关重组缓冲上限须 ≥ 此值。
+    private static final int MAX_CONTROL_PAYLOAD = 1024;
     private static final int MAX_REPLY_BYTES = 64 * 1024;
     private static final long NOTIFY_TIMEOUT_MS = 5000;
+    // notify 失败同帧重试（同步返回 false 与 onNotificationSent status≠0 共用）：
+    // 50ms 起指数退避、单次延迟上限 1 秒、最多重试 10 次、单帧总预算 10 秒，
+    // 任一先到即判失败（语音整 job 失败走既有退避/HTTP 回退，控制帧如实丢弃
+    // 且 ack 不回 onBleAckSent，服务层保留 pending ack 下轮补发）。
+    private static final int NOTIFY_RETRY_MAX = 10;
+    private static final long NOTIFY_RETRY_BASE_MS = 50;
+    private static final long NOTIFY_RETRY_MAX_DELAY_MS = 1000;
+    private static final long NOTIFY_RETRY_BUDGET_MS = 10000;
 
     public interface Listener {
         // ready = 已连接且手机已订阅 TX notify（此时才能真正发帧）
@@ -138,6 +165,11 @@ public class BleServer {
     private Frame inFlight = null;
     private int inFlightGen = 0;
     private int txSeq = 0;
+    // 失败帧退避期间禁止 pump 发任何帧：重试帧已放回队首，但控制队列优先
+    // 于语音队列，若不设闸，新入队帧的 pump() 会抢在重试帧前面发出，
+    // 打乱分片/语音帧顺序。闸到点由重试时预定的延迟 pump() 重新驱动。
+    private long pumpBlockedUntilMs = 0;
+    private long nextGroupId = 0;
 
     // ---- 接收拼装 ----
     private final ByteArrayOutputStream replyBuf = new ByteArrayOutputStream();
@@ -153,8 +185,11 @@ public class BleServer {
     private static class Frame {
         byte[] data;
         Job job;        // 语音文件 job，控制帧为 null
-        String ackId;   // ack 帧发出后回调用，其余为 null
-        int retries;
+        String ackId;   // ack 最后一片发出确认后回调用，其余为 null
+        long group;     // 控制帧分片组号：任一片最终失败须清掉同组剩余分片，
+                        // 否则网关会把缺片的 ack/status 拼成坏串；0 = 无组
+        int retries;    // 本帧已重试次数（同步 false 与 status≠0 共用计数）
+        long firstFailMs; // 本帧首次失败时刻，算总重试预算；0 = 未失败过
     }
 
     public BleServer(Context ctx, Listener listener) {
@@ -501,12 +536,19 @@ public class BleServer {
     // ---------------------------------------------------------------- 发送
 
     private byte[] buildFrame(int type, byte[] payload, int off, int len) {
+        return buildFrame(type, payload, off, len, false, false);
+    }
+
+    private byte[] buildFrame(int type, byte[] payload, int off, int len,
+                              boolean moreFragments, boolean isFragment) {
         if (len > MAX_PAYLOAD) len = MAX_PAYLOAD;
         byte[] frame = new byte[HEADER_LEN + len];
         synchronized (lock) {
             int seq = txSeq;
             txSeq = (txSeq + 1) & 0xFFFF;
-            frame[0] = (byte) type;
+            frame[0] = (byte) (type
+                    | (moreFragments ? TYPE_MORE_FLAG : 0)
+                    | (isFragment ? TYPE_FRAGMENT_FLAG : 0));
             frame[1] = (byte) (seq >> 8);
             frame[2] = (byte) seq;
         }
@@ -516,10 +558,52 @@ public class BleServer {
         return frame;
     }
 
-    private void enqueue(Frame f, boolean control) {
+    // 当前 MTU 下单帧可带 payload：整帧须 ≤ mtu-3（ATT 头占 3 字节），
+    // 再扣 5 字节帧头。MTU=23 时为 15；MTU 未协商/被重置时按 23 算，
+    // 宁可多分片也不发超限帧。分片大小在建帧时采样：MTU 只在连接内
+    // 协商一次（断开时队列被 failAllQueued 清空），不存在中途变小。
+    private int payloadCapacity() {
+        return Math.min(MAX_PAYLOAD, Math.max(1, mtu - 3 - HEADER_LEN));
+    }
+
+    // 把一个逻辑帧按当前 MTU 切成物理帧追加到 out（空 payload 也出一帧）。
+    // 多分片时：首片仅 TYPE_MORE_FLAG、中间片两标志、末片仅
+    // TYPE_FRAGMENT_FLAG；单片两标志皆清零，与旧版帧逐字节一致。
+    private void addFragments(List<Frame> out, int type, byte[] payload,
+                              Job job, String ackId) {
+        int cap = payloadCapacity();
+        int base = out.size();
+        boolean fragmented = payload.length > cap;
+        int off = 0;
+        do {
+            int len = Math.min(cap, payload.length - off);
+            boolean more = off + len < payload.length;
+            Frame f = new Frame();
+            f.data = buildFrame(type, payload, off, len, more, fragmented && off > 0);
+            f.job = job;
+            // ackId 只挂最后一片：全部分片确认发出才算 ack 送达
+            f.ackId = more ? null : ackId;
+            out.add(f);
+            off += len;
+        } while (off < payload.length);
+        if (out.size() - base > 1) {
+            Log.i(TAG, "frame fragmented type=" + type
+                    + " payload=" + payload.length + " mtu=" + mtu
+                    + " cap=" + cap + " fragments=" + (out.size() - base));
+        }
+    }
+
+    // 控制帧统一入口：按 MTU 分片后整组进控制队列，与语音帧同一 pump
+    // 流控（1-in-flight + 失败退避重试），不再有超 ATT 上限的控制帧。
+    private void enqueueControl(int type, byte[] payload, String ackId) {
+        List<Frame> frames = new ArrayList<Frame>();
+        addFragments(frames, type, payload, null, ackId);
         synchronized (lock) {
-            if (control) controlQueue.addLast(f);
-            else normalQueue.addLast(f);
+            long group = ++nextGroupId;
+            for (Frame f : frames) {
+                f.group = group;
+                controlQueue.addLast(f);
+            }
         }
         pump();
     }
@@ -533,6 +617,16 @@ public class BleServer {
         synchronized (lock) {
             if (inFlight != null) return;
             if (!isReady()) return;
+            // 失败帧退避中：不许后来帧抢发（见 pumpBlockedUntilMs 注释）。
+            // 补一个到点 pump 兜底：预定延迟与墙钟闸差 1ms 时队列不能停摆
+            // （多余的 pump 只会因 inFlight/闸再挡一次，无副作用）。
+            long blockedMs = pumpBlockedUntilMs - System.currentTimeMillis();
+            if (blockedMs > 0) {
+                handler.postDelayed(new Runnable() {
+                    @Override public void run() { pump(); }
+                }, blockedMs + 1);
+                return;
+            }
             f = !controlQueue.isEmpty() ? controlQueue.pollFirst() : normalQueue.pollFirst();
             if (f == null) return;
             inFlight = f;
@@ -549,25 +643,13 @@ public class BleServer {
                     + " frameLen=" + f.data.length + " mtu=" + mtu + " err=" + e);
         }
         if (!ok) {
-            // 诊断：分片断点定位靠这行（type/帧长/mtu/重试次数）
-            Log.e(TAG, "notify returned false type=" + (f.data[0] & 0xFF)
-                    + " frameLen=" + f.data.length + " mtu=" + mtu
-                    + " retries=" + f.retries + " ready=" + isReady());
-            // 栈忙/未订阅：放回队首延迟重试，超过上限判定失败
+            // 同步返回 false：栈当场拒绝、帧确定未发出，重发无重复风险。
+            // 与 onNotificationSent status≠0 共用同一退避重试逻辑。
             synchronized (lock) {
                 if (inFlight == f) inFlight = null;
-                f.retries++;
-                if (f.retries <= 20 && isReady()) {
-                    if (f.job == null) controlQueue.addFirst(f);
-                    else normalQueue.addFirst(f);
-                } else {
-                    failFrameLocked(f);
-                    return;
-                }
+                inFlightGen++;
+                retryOrFailLocked(f, "notify returned false");
             }
-            handler.postDelayed(new Runnable() {
-                @Override public void run() { pump(); }
-            }, 200);
             return;
         }
         // onNotificationSent 丢失看门狗：超时按失败处理，避免队列永久卡死
@@ -598,10 +680,65 @@ public class BleServer {
         }, NOTIFY_TIMEOUT_MS);
     }
 
+    // 失败帧同帧退避重试（调用方须持有 lock，且已清 inFlight）。
+    // 重发的是同一 byte[]、同一 seq：网关按 seq 去重，即使原帧其实已
+    // 到达也不会重复拼装（语义分析见 onNotificationSent）。
+    // 重试帧放回原队列队首并设 pump 闸，保证顺序不被后来帧抢发打乱；
+    // 次数/总预算耗尽或已断开才判失败——语音整 job 失败（服务层退避/
+    // HTTP 回退），控制帧丢弃且不回 ack 确认（pending ack 保留补发），
+    // 两种都是诚实失败，不冒充已送达。
+    private void retryOrFailLocked(Frame f, String why) {
+        long now = System.currentTimeMillis();
+        if (f.firstFailMs == 0) f.firstFailMs = now;
+        boolean exhausted = f.retries >= NOTIFY_RETRY_MAX
+                || now - f.firstFailMs >= NOTIFY_RETRY_BUDGET_MS;
+        Log.e(TAG, why + " type=" + (f.data[0] & 0xFF)
+                + " frameLen=" + f.data.length + " mtu=" + mtu
+                + " retries=" + f.retries + "/" + NOTIFY_RETRY_MAX
+                + " ready=" + isReady()
+                + (exhausted || !isReady() ? " -> give up" : " -> retry same frame"));
+        if (exhausted || !isReady()) {
+            failFrameLocked(f);
+            // 闸外可能还有排队帧（如控制帧失败后语音帧还在）：立即驱动，
+            // 但若正处在另一帧的退避闸内，pump() 会自行挡住。
+            handler.post(new Runnable() {
+                @Override public void run() { pump(); }
+            });
+            return;
+        }
+        f.retries++;
+        long delay = Math.min(NOTIFY_RETRY_MAX_DELAY_MS,
+                NOTIFY_RETRY_BASE_MS << Math.min(f.retries - 1, 10));
+        if (f.job == null) controlQueue.addFirst(f);
+        else normalQueue.addFirst(f);
+        pumpBlockedUntilMs = now + delay;
+        handler.postDelayed(new Runnable() {
+            @Override public void run() { pump(); }
+        }, delay);
+    }
+
     // 调用方须持有 lock
     private void failFrameLocked(Frame f) {
         Job job = f.job;
-        if (job == null || job.failed) return;
+        if (job == null) {
+            // 控制帧最终失败：如实记录。ack 不回 onBleAckSent，服务层
+            // pendingAckId 保留、20 秒循环/重连时补发；status/ping 下轮重发。
+            // 同组剩余分片一并清掉，绝不让网关拼出缺片的坏 ack/status；
+            // 网关侧靠下一逻辑帧首片重置 + seq 连续性校验丢弃半截缓冲。
+            int purged = 0;
+            if (f.group != 0) {
+                Iterator<Frame> it = controlQueue.iterator();
+                while (it.hasNext()) {
+                    if (it.next().group == f.group) { it.remove(); purged++; }
+                }
+            }
+            Log.e(TAG, "control frame dropped type=" + (f.data[0] & 0xFF)
+                    + " frameLen=" + f.data.length
+                    + " ackId=" + (f.ackId != null)
+                    + " purgedFragments=" + purged);
+            return;
+        }
+        if (job.failed) return;
         job.failed = true;
         // 语音 job 一帧失败即整文件失败：清掉它剩余的帧，手机端因收不到 voiceEnd 应丢弃半截文件
         purgeJobLocked(normalQueue, job);
@@ -628,6 +765,7 @@ public class BleServer {
             for (Frame f : controlQueue) if (f.job != null && !jobs.contains(f.job)) jobs.add(f.job);
             normalQueue.clear();
             controlQueue.clear();
+            pumpBlockedUntilMs = 0;
         }
         for (Job j : jobs) {
             if (!j.failed) {
@@ -659,7 +797,7 @@ public class BleServer {
             Log.e(TAG, "read voice file fail: " + e);
             return false;
         }
-        int payloadSize = Math.min(MAX_PAYLOAD, Math.max(1, mtu - 3 - HEADER_LEN));
+        int payloadSize = payloadCapacity();
         byte[] nameBytes;
         try {
             nameBytes = file.getName().getBytes("UTF-8");
@@ -669,7 +807,10 @@ public class BleServer {
 
         Job job = new Job();
         List<Frame> frames = new ArrayList<Frame>();
-        frames.add(jobFrame(TYPE_VOICE_START, nameBytes, 0, nameBytes.length, job));
+        // voiceStart 文件名同样按 MTU 分片（MTU=23 时 23 字节文件名切 2 片），
+        // 与 chunk 一起进语音队列、同一 pump 流控；remaining 按物理帧计数，
+        // 任一片重试耗尽整 job 失败，网关收不到 voiceEnd 丢弃半截。
+        addFragments(frames, TYPE_VOICE_START, nameBytes, job, null);
         for (int off = 0; off < bytes.length; off += payloadSize) {
             int len = Math.min(payloadSize, bytes.length - off);
             frames.add(jobFrame(TYPE_VOICE_CHUNK, bytes, off, len, job));
@@ -735,39 +876,31 @@ public class BleServer {
         }
     }
 
-    // ack 帧（控制队列优先）；发出确认后回调 onBleAckSent
+    // ack 帧（控制队列优先、按 MTU 分片）；全部分片确认发出后回调 onBleAckSent
     public boolean sendAck(String replyId) {
         if (!isReady() || replyId == null) return false;
-        Frame f = new Frame();
-        f.data = buildFrame(TYPE_ACK, utf8(replyId), 0, utf8(replyId).length);
-        f.ackId = replyId;
-        enqueue(f, true);
+        enqueueControl(TYPE_ACK, utf8(replyId), replyId);
         return true;
     }
 
     public boolean sendStatus(String status) {
         if (!isReady()) return false;
-        byte[] p = utf8(status == null ? "" : status);
-        Frame f = new Frame();
-        f.data = buildFrame(TYPE_STATUS, p, 0, p.length);
-        enqueue(f, true);
+        enqueueControl(TYPE_STATUS, utf8(status == null ? "" : status), null);
         return true;
     }
 
     public boolean sendPing() {
         if (!isReady()) return false;
-        Frame f = new Frame();
-        f.data = buildFrame(TYPE_PING, new byte[0], 0, 0);
-        enqueue(f, true);
+        enqueueControl(TYPE_PING, new byte[0], null);
         return true;
     }
 
     private static byte[] utf8(String s) {
         try {
             byte[] b = s.getBytes("UTF-8");
-            if (b.length > MAX_PAYLOAD) {
-                byte[] t = new byte[MAX_PAYLOAD];
-                System.arraycopy(b, 0, t, 0, MAX_PAYLOAD);
+            if (b.length > MAX_CONTROL_PAYLOAD) {
+                byte[] t = new byte[MAX_CONTROL_PAYLOAD];
+                System.arraycopy(b, 0, t, 0, MAX_CONTROL_PAYLOAD);
                 return t;
             }
             return b;
@@ -862,22 +995,34 @@ public class BleServer {
                 done = inFlight;
                 inFlight = null;
                 inFlightGen++;
-                if (done != null && done.job != null) {
-                    if (status == BluetoothGatt.GATT_SUCCESS) {
-                        if (--done.job.remaining <= 0 && !done.job.failed) {
-                            done.job.done.countDown();
-                        }
-                    } else {
-                        Log.e(TAG, "notification sent status=" + status
-                                + " type=" + (done.data[0] & 0xFF)
-                                + " frameLen=" + done.data.length + " mtu=" + mtu
-                                + " jobRemaining=" + done.job.remaining);
-                        failFrameLocked(done);
+                if (done == null) {
+                    // 无在飞帧却收到回调（超时/硬重置后迟到的回调）：忽略，
+                    // 不能把别人的帧误判成功或失败。
+                    Log.i(TAG, "notification sent with no in-flight frame status=" + status);
+                } else if (status == BluetoothGatt.GATT_SUCCESS) {
+                    // 只有成功才消费该帧：job.remaining 递减、ack 确认回调。
+                    if (done.job != null
+                            && --done.job.remaining <= 0 && !done.job.failed) {
+                        done.job.done.countDown();
                     }
-                } else if (done != null && status != BluetoothGatt.GATT_SUCCESS) {
-                    Log.e(TAG, "notification sent status=" + status
-                            + " type=" + (done.data[0] & 0xFF)
-                            + " frameLen=" + done.data.length + " mtu=" + mtu);
+                } else {
+                    // status≠0 的帧消费语义（P0 修复依据）：
+                    // 143 = GATT_CONGESTED，蓝牙栈 TX 队列拥塞、该 notify
+                    // 未被栈接受/未发出，帧未被消费，同帧重发不会重复。
+                    // 其它非 0 状态（如 GATT_FAILURE）文档未保证帧一定
+                    // 没到达对端，理论上存在“已到达但回报失败”的歧义；
+                    // 因此重发同一 byte[]、同一 seq，网关按 seq 对紧邻
+                    // 重复帧去重——真重复也不会重复拼 chunk/重复触发，
+                    // 真丢失则靠这次重发补上。两头都安全，才敢重试。
+                    // 此前这里直接 failFrameLocked：一次拥塞放大成整条
+                    // 语音失败 + 60 秒退避 + HTTP 回退。现在退避重试，
+                    // 次数/预算耗尽才诚实判失败（见 retryOrFailLocked）。
+                    // 注意与“无回调超时”区别：超时是栈可能假死、帧状态
+                    // 完全未知，仍按失败 + 连击硬重置处理，不在此重试。
+                    retryOrFailLocked(done,
+                            "notification sent status=" + status
+                            + " jobRemaining="
+                            + (done.job == null ? -1 : done.job.remaining));
                 }
             }
             if (done != null && done.ackId != null
@@ -887,6 +1032,7 @@ public class BleServer {
                     @Override public void run() { listener.onBleAckSent(ackId); }
                 });
             }
+            // 失败重试时 pump 闸未到点，pump() 会挡住；成功时发下一帧。
             pump();
         }
 

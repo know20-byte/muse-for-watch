@@ -37,6 +37,9 @@ iPhone 作 BLE central，连接 OPPO Watch 2 手表应用（peripheral 广播）
 - RX 特征（手机 → 手表，write with response）：`4C495341-0003-4000-8000-000000000001`
 - 帧格式：`[type: UInt8][seq: UInt16 BE][len: UInt16 BE][payload]`，单帧 payload ≤ 180 字节
 - 一次 notify / write 只携带一帧
+- 手表→手机的 voiceStart/ack/status 按当前 MTU 切分（整帧 ≤ MTU-3），
+  type 高位两比特标志区分首/中/末片（0x80/0xC0/0x40），网关按 type 重组、按 seq
+  去重手表同帧重试；旧手表不分片的帧照常处理（手表 2.9.6 / 网关 1.3.2）
 
 | type | 含义 | 方向 | payload |
 |---|---|---|---|

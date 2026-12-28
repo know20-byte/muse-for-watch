@@ -66,6 +66,9 @@
 帧格式：`[type:1][seq:2 BE][len:2 BE][payload，len ≤ 180]`，
 **一次 notify / 一次 write 只带一帧**。`seq` 由发送方逐帧递增（16 位回绕），
 接收方仅做丢帧日志（BLE 本身有序可靠）。
+手表→手机的 voiceStart/ack/status 按当前 MTU 切分（整帧 ≤ MTU-3），
+type 高位两比特标志区分首/中/末片（0x80/0xC0/0x40），网关按 type 重组；MTU 足够大
+时不分片、与旧版帧一致（v2.9.6 / 网关 1.3.2 起，旧手表帧网关照常处理）。
 
 | type | 名称 | 方向 | payload |
 |---|---|---|---|
@@ -82,6 +85,10 @@
 
 - 同一时刻只发一帧 notify，等 `onNotificationSent` 再发下一帧；
   ack/status 走控制队列，优先于语音帧。单帧 5 秒无回调按失败处理。
+  notify 同步返回 false 或 `onNotificationSent` status≠0（含 143
+  GATT_CONGESTED）时同帧同 seq 退避重试（50ms 起指数退避、上限
+  10 次/单帧 10 秒，网关按 seq 去重防重复拼装），耗尽才判失败，
+  不再一次拥塞整条语音判失败。
 - 分片大小 = `min(180, MTU-8)`；发送前等 MTU 协商（iOS central 自动发起，
   常见 185/247/512）。MTU 仍为 23 时每帧只能带 15 字节（慢但可用）。
 - 广播只带 service UUID，不带设备名（省电、防泄露）；未连接时用
