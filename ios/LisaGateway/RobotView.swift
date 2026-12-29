@@ -3,7 +3,7 @@ import SwiftUI
 /// 机器人遥控页：MJPEG 实时画面 + 底盘方向键 + 机械臂微调。
 /// 服务器是家里 Mac 的 robot-receiver（局域网）。
 struct RobotView: View {
-    @AppStorage("robotBaseURL") private var baseURL = "http://100.108.137.70:8792"
+    @AppStorage("robotBaseURL") private var baseURL = "https://mac-mini.taild81638.ts.net:8443"
     @StateObject private var stream = MJPEGStream()
     @State private var msg = ""
     @State private var showSettings = false
@@ -85,6 +85,11 @@ struct RobotView: View {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let u = Bundle.main.url(forResource: "PrefilledConfig", withExtension: "plist"),
+           let d = NSDictionary(contentsOf: u) as? [String: String],
+           let t = d["driveToken"] {
+            req.setValue(t, forHTTPHeaderField: "X-Drive-Token")
+        }
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["action": action])
         req.timeoutInterval = 10
         URLSession.shared.dataTask(with: req) { data, _, err in
