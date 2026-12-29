@@ -89,7 +89,7 @@ public class LisaVoiceSessionService extends VoiceInteractionSessionService {
                 recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
                 recorder.setAudioSamplingRate(16000);
                 recorder.setAudioChannels(1);
-                recorder.setAudioEncodingBitRate(32000);
+                recorder.setAudioEncodingBitRate(16000);
                 recorder.setOutputFile(recFile.getAbsolutePath());
                 recorder.prepare();
                 recorder.start();

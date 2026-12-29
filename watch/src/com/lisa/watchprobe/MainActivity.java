@@ -530,8 +530,8 @@ public class MainActivity extends Activity {
         // 底部栏：键盘 / 头像 / 麦克风
         LinearLayout bottomBar = new LinearLayout(this);
         bottomBar.setOrientation(LinearLayout.HORIZONTAL);
-        bottomBar.setGravity(Gravity.CENTER_VERTICAL);
-        bottomBar.setPadding(0, 8, 0, (int)(screenH*0.055f));
+        bottomBar.setGravity(Gravity.CENTER);
+        bottomBar.setPadding(0, 8, 0, (int)(screenH*0.07f));
         IconView kbBtn = new IconView(this, 1);
         kbBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -543,12 +543,19 @@ public class MainActivity extends Activity {
         android.widget.ImageView face = new android.widget.ImageView(this);
         int jid = getResources().getIdentifier("jolly", "drawable", getPackageName());
         if (jid != 0) face.setImageResource(jid);
-        int faceSize = (int)(pageW * 0.20f);
+        int faceSize = (int)(pageW * 0.26f);
         LinearLayout.LayoutParams faceLp = new LinearLayout.LayoutParams(faceSize, faceSize);
-        faceLp.leftMargin = (int)(pageW*0.10f);
-        faceLp.rightMargin = (int)(pageW*0.10f);
+        faceLp.leftMargin = (int)(pageW*0.045f);
+        faceLp.rightMargin = (int)(pageW*0.045f);
         face.setLayoutParams(faceLp);
-        face.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+        face.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+        android.graphics.drawable.GradientDrawable faceBg =
+                new android.graphics.drawable.GradientDrawable();
+        faceBg.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+        faceBg.setColor(Color.rgb(30,34,46));
+        face.setBackground(faceBg);
+        int facePad = (int)(pageW*0.018f);
+        face.setPadding(facePad, facePad, facePad, facePad);
         bottomBar.addView(face);
         IconView micBtn = new IconView(this, 2);
         micBtn.setOnTouchListener(new View.OnTouchListener() {
@@ -575,11 +582,6 @@ public class MainActivity extends Activity {
         page2Wrap.addView(page2, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.MATCH_PARENT));
-        ScrollView page2Scroll = new ScrollView(this);
-        page2Scroll.setLayoutParams(new LinearLayout.LayoutParams(pageW,
-                LinearLayout.LayoutParams.MATCH_PARENT));
-        page2Scroll.addView(page2Wrap);
-
         LinearLayout pages = new LinearLayout(this);
         pages.setOrientation(LinearLayout.HORIZONTAL);
         pages.addView(root);
@@ -716,7 +718,7 @@ public class MainActivity extends Activity {
         IconView(Context c, int type) {
             super(c);
             this.type = type;
-            int size = (int) (pageW * 0.17f);
+            int size = (int) (pageW * 0.185f);
             setLayoutParams(new LinearLayout.LayoutParams(size, size));
         }
         @Override protected void onDraw(Canvas cv) {
@@ -982,7 +984,7 @@ public class MainActivity extends Activity {
             recorder.setAudioEncoder(android.media.MediaRecorder.AudioEncoder.AAC);
             recorder.setAudioSamplingRate(16000);
             recorder.setAudioChannels(1);
-            recorder.setAudioEncodingBitRate(32000);
+            recorder.setAudioEncodingBitRate(16000);
             recorder.setOutputFile(recFile.getAbsolutePath());
             recorder.prepare();
             recorder.start();
