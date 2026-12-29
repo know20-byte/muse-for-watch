@@ -19,7 +19,7 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
-// Lisa手表界面 v2.9.6：第一页全屏 Muse 默认头像 Jolly（模仿官方 Muse 手表界面：
+// Lisa手表界面 v3.0.0：第一页全屏 Muse 默认头像 Jolly（模仿官方 Muse 手表界面：
 // 大头像、右上角时间、底部电话/消息/麦克风三图标），待机呼吸、录音波纹随音量、
 // 录音大号秒数计时牌、朗读可点 X/点头像打断。
 // 交互不变：按住麦克风说话、左滑（或点消息图标）看历史。回复接收/朗读由
@@ -41,6 +41,13 @@ public class MainActivity extends Activity {
     private boolean autoMode; // 按键唤起自动录音：点麦克风结束发送
     private boolean clearArmed; // 清空历史两段确认：第一次点变“确认清空？”
     private long lastShownVoiceResultAt; // 已显示过的语音发送结果时间戳
+    private LinearLayout phrasePanel;
+    private TextView chatStatus;
+    private TextView chatTime;
+    private ScrollView chatScroll;
+    private android.widget.FrameLayout voicePage;
+    private TextView voiceStatus;
+    private AvatarView voiceAvatar;
 
     // 录音/朗读状态轮询：振幅喂给头像嘴型，静音超 2 秒轻提示（不自动结束）
     private final Runnable tick = new Runnable() {
@@ -243,22 +250,22 @@ public class MainActivity extends Activity {
         // 电话/消息缩小退到两侧。麦克风直径约屏宽 1/3，热区见 onTouch。
         private void drawBottomIcons(Canvas cv, float w, float h) {
             float iy = h * 0.845f;
-            float[] xs = {w * 0.155f, w * 0.845f};
+            float[] xs = {w * 0.20f, w * 0.80f};
             for (int i = 0; i < 2; i++) {
                 p.setStyle(Paint.Style.FILL);
                 p.setColor(Color.argb(190, 26, 32, 48));
-                cv.drawCircle(xs[i], iy, w * 0.072f, p);
+                cv.drawCircle(xs[i], iy, w * 0.105f, p);
                 p.setStyle(Paint.Style.STROKE);
                 p.setStrokeWidth(w * 0.008f);
                 p.setColor(Color.argb(160, 148, 180, 220));
-                cv.drawCircle(xs[i], iy, w * 0.072f, p);
+                cv.drawCircle(xs[i], iy, w * 0.105f, p);
             }
             p.setStyle(Paint.Style.FILL);
-            drawPhoneIcon(cv, xs[0], iy, w * 0.04f);
-            drawChatIcon(cv, xs[1], iy, w * 0.042f);
+            drawPhoneIcon(cv, xs[0], iy, w * 0.052f);
+            drawChatIcon(cv, xs[1], iy, w * 0.055f);
             // 麦克风：大圆钮，录音时变红并略放大
             float mx = w * 0.5f;
-            float mr = w * (recording ? 0.175f : 0.165f);
+            float mr = w * (recording ? 0.125f : 0.115f);
             p.setShader(new android.graphics.RadialGradient(
                     mx - mr * 0.35f, iy - mr * 0.4f, mr * 1.6f,
                     recording
@@ -391,9 +398,9 @@ public class MainActivity extends Activity {
                     downX = x; downY = y;
                     if (avatar.isSpeaking() && x < w * 0.30f && y < h * 0.22f) {
                         zone = 4;
-                    } else if (y > h * 0.66f && x > w * 0.27f && x < w * 0.73f) {
-                        zone = 3; // 麦克风大热区：下半部中央，闭眼也能按中
-                    } else if (y > h * 0.74f) {
+                    } else if (y > h * 0.66f && x > w * 0.35f && x < w * 0.65f) {
+                        zone = 3; // 麦克风热区：底部中央
+                    } else if (y > h * 0.72f) {
                         zone = x < w * 0.5f ? 1 : 2;
                     } else {
                         zone = 0;
@@ -419,7 +426,7 @@ public class MainActivity extends Activity {
                     } else if (tap && zone == 4) {
                         stopSpeaking();
                     } else if (tap && zone == 1) {
-                        tvStatus.setText("通话在手机上和 Lisa 聊");
+                        showVoicePage();
                     } else if (tap && zone == 2) {
                         pager.smoothScrollTo(pageW, 0);
                         updateDots(1);
@@ -454,34 +461,129 @@ public class MainActivity extends Activity {
         tvStatus.setLayoutParams(statusLp);
         root.addView(tvStatus);
 
-        // 第二页：消息历史（Lisa 回复的文字，新的在上，可上下滚动）
+        // 第二页：聊天气泡页（仿官方：自己棕色靠右、Lisa 深色靠左、右上角时间，
+        // 底部左键盘/中头像/右麦克风）。左滑进入，历史数据来自 Store。
         LinearLayout page2 = new LinearLayout(this);
         page2.setOrientation(LinearLayout.VERTICAL);
-        page2.setBackground(makeBg());
-        // 圆屏安全区：左右各留屏宽 13%、顶部 10%，避免被圆角裁切
-        int padH = (int) (pageW * 0.13f);
-        page2.setPadding(padH, (int) (screenH * 0.10f), padH, (int) (screenH * 0.14f));
+        page2.setBackgroundColor(Color.BLACK);
+        page2.setPadding((int)(pageW*0.07f),(int)(screenH*0.045f),(int)(pageW*0.07f),0);
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
         TextView histTitle = new TextView(this);
-        histTitle.setText("消息历史");
-        histTitle.setTextSize(16);
+        histTitle.setText("Lisa");
+        histTitle.setTextSize(15);
         histTitle.getPaint().setFakeBoldText(true);
-        histTitle.setTextColor(Color.rgb(94, 234, 212));
-        histTitle.setGravity(Gravity.CENTER);
-        histTitle.setPadding(0, 0, 0, 16);
-        page2.addView(histTitle);
+        histTitle.setTextColor(Color.WHITE);
+        histTitle.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        topBar.addView(histTitle);
+        chatTime = new TextView(this);
+        chatTime.setTextSize(15);
+        chatTime.getPaint().setFakeBoldText(true);
+        chatTime.setTextColor(Color.WHITE);
+        chatTime.setGravity(Gravity.RIGHT);
+        topBar.addView(chatTime);
+        page2.addView(topBar);
         historyList = new LinearLayout(this);
         historyList.setOrientation(LinearLayout.VERTICAL);
-        page2.addView(historyList);
+        historyList.setPadding(0, 12, 0, 12);
+        chatScroll = new ScrollView(this);
+        chatScroll.setBackgroundColor(Color.BLACK);
+        chatScroll.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        chatScroll.addView(historyList);
+        page2.addView(chatScroll);
+        chatStatus = new TextView(this);
+        chatStatus.setTextSize(11);
+        chatStatus.setTextColor(Color.rgb(160,170,190));
+        chatStatus.setGravity(Gravity.CENTER);
+        page2.addView(chatStatus);
+        // 常用短语面板（键盘按钮开关）
+        phrasePanel = new LinearLayout(this);
+        phrasePanel.setOrientation(LinearLayout.VERTICAL);
+        phrasePanel.setVisibility(View.GONE);
+        String[] phrases = {"今天天气怎么样", "提醒我喝水", "现在几点了",
+                "讲个笑话", "今天有什么安排", "晚安"};
+        for (final String ph : phrases) {
+            TextView item = new TextView(this);
+            item.setText(ph);
+            item.setTextSize(14);
+            item.setTextColor(Color.WHITE);
+            item.setGravity(Gravity.CENTER);
+            item.setPadding(20, 14, 20, 14);
+            android.graphics.drawable.GradientDrawable bg =
+                    new android.graphics.drawable.GradientDrawable();
+            bg.setCornerRadius(999f);
+            bg.setColor(Color.rgb(38,42,52));
+            item.setBackground(bg);
+            LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            ilp.bottomMargin = 10;
+            item.setLayoutParams(ilp);
+            item.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { sendPhrase(ph); }
+            });
+            phrasePanel.addView(item);
+        }
+        page2.addView(phrasePanel);
+        // 底部栏：键盘 / 头像 / 麦克风
+        LinearLayout bottomBar = new LinearLayout(this);
+        bottomBar.setOrientation(LinearLayout.HORIZONTAL);
+        bottomBar.setGravity(Gravity.CENTER_VERTICAL);
+        bottomBar.setPadding(0, 8, 0, (int)(screenH*0.055f));
+        IconView kbBtn = new IconView(this, 1);
+        kbBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                phrasePanel.setVisibility(phrasePanel.getVisibility() == View.VISIBLE
+                        ? View.GONE : View.VISIBLE);
+            }
+        });
+        bottomBar.addView(kbBtn);
+        android.widget.ImageView face = new android.widget.ImageView(this);
+        int jid = getResources().getIdentifier("jolly", "drawable", getPackageName());
+        if (jid != 0) face.setImageResource(jid);
+        int faceSize = (int)(pageW * 0.20f);
+        LinearLayout.LayoutParams faceLp = new LinearLayout.LayoutParams(faceSize, faceSize);
+        faceLp.leftMargin = (int)(pageW*0.10f);
+        faceLp.rightMargin = (int)(pageW*0.10f);
+        face.setLayoutParams(faceLp);
+        face.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+        bottomBar.addView(face);
+        IconView micBtn = new IconView(this, 2);
+        micBtn.setOnTouchListener(new View.OnTouchListener() {
+            @Override public boolean onTouch(View v, MotionEvent ev) {
+                if (ev.getAction() == MotionEvent.ACTION_DOWN) {
+                    v.getParent().requestDisallowInterceptTouchEvent(true);
+                    startRecord();
+                    return true;
+                } else if (ev.getAction() == MotionEvent.ACTION_UP
+                        || ev.getAction() == MotionEvent.ACTION_CANCEL) {
+                    stopRecord();
+                    return true;
+                }
+                return true;
+            }
+        });
+        bottomBar.addView(micBtn);
+        page2.addView(bottomBar);
+        LinearLayout page2Wrap = new LinearLayout(this);
+        page2Wrap.setOrientation(LinearLayout.VERTICAL);
+        page2Wrap.setBackgroundColor(Color.BLACK);
+        page2Wrap.setLayoutParams(new LinearLayout.LayoutParams(pageW,
+                LinearLayout.LayoutParams.MATCH_PARENT));
+        page2Wrap.addView(page2, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.MATCH_PARENT));
         ScrollView page2Scroll = new ScrollView(this);
-        page2Scroll.setBackground(makeBg());
         page2Scroll.setLayoutParams(new LinearLayout.LayoutParams(pageW,
                 LinearLayout.LayoutParams.MATCH_PARENT));
-        page2Scroll.addView(page2);
+        page2Scroll.addView(page2Wrap);
 
         LinearLayout pages = new LinearLayout(this);
         pages.setOrientation(LinearLayout.HORIZONTAL);
         pages.addView(root);
-        pages.addView(page2Scroll);
+        pages.addView(page2Wrap);
         pager = new HorizontalScrollView(this);
         pager.setHorizontalScrollBarEnabled(false);
         pager.setOverScrollMode(android.view.View.OVER_SCROLL_NEVER);
@@ -511,6 +613,66 @@ public class MainActivity extends Activity {
         dots.setLayoutParams(dotsLp);
         frame.addView(dots);
         updateDots(0);
+        // 语音模式页（电话按钮）：大形象 + 状态 + 按住说话，点左上 X 返回
+        voicePage = new android.widget.FrameLayout(this);
+        voicePage.setBackgroundColor(Color.BLACK);
+        voicePage.setVisibility(View.GONE);
+        voiceAvatar = new AvatarView(this);
+        voicePage.addView(voiceAvatar, new android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT));
+        voiceStatus = new TextView(this);
+        voiceStatus.setText("按住麦克风说话");
+        voiceStatus.setTextSize(14);
+        voiceStatus.setTextColor(Color.WHITE);
+        voiceStatus.setGravity(Gravity.CENTER);
+        android.widget.FrameLayout.LayoutParams vsLp =
+                new android.widget.FrameLayout.LayoutParams(
+                        android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                        android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                        Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        vsLp.topMargin = (int)(screenH * 0.06f);
+        voiceStatus.setLayoutParams(vsLp);
+        voicePage.addView(voiceStatus);
+        TextView closeBtn = new TextView(this);
+        closeBtn.setText("\u00D7");
+        closeBtn.setTextSize(26);
+        closeBtn.setTextColor(Color.WHITE);
+        closeBtn.setGravity(Gravity.CENTER);
+        int cbSize = (int)(pageW * 0.16f);
+        android.widget.FrameLayout.LayoutParams cbLp =
+                new android.widget.FrameLayout.LayoutParams(cbSize, cbSize,
+                        Gravity.TOP | Gravity.LEFT);
+        cbLp.leftMargin = (int)(pageW * 0.05f);
+        cbLp.topMargin = (int)(screenH * 0.04f);
+        closeBtn.setLayoutParams(cbLp);
+        closeBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { voicePage.setVisibility(View.GONE); }
+        });
+        voicePage.addView(closeBtn);
+        voiceAvatar.setOnTouchListener(new View.OnTouchListener() {
+            @Override public boolean onTouch(View v, MotionEvent ev) {
+                float w = v.getWidth(), h = v.getHeight();
+                if (ev.getAction() == MotionEvent.ACTION_DOWN
+                        && ev.getY() > h * 0.66f && ev.getX() > w * 0.35f
+                        && ev.getX() < w * 0.65f) {
+                    voiceStatus.setText("松手发送");
+                    startRecord();
+                    return true;
+                } else if (ev.getAction() == MotionEvent.ACTION_UP
+                        || ev.getAction() == MotionEvent.ACTION_CANCEL) {
+                    if (recorder != null) {
+                        stopRecord();
+                        voiceStatus.setText("已发送，等 Lisa 回复");
+                    }
+                    return true;
+                }
+                return true;
+            }
+        });
+        frame.addView(voicePage, new android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT));
         setContentView(frame);
         refreshHistory();
 
@@ -527,6 +689,63 @@ public class MainActivity extends Activity {
         }
         startSvc(null);
         handleAutoRecord(getIntent());
+    }
+
+
+    private void showVoicePage() {
+        if (voicePage != null) {
+            voicePage.setVisibility(View.VISIBLE);
+            voiceAvatar.startAnim();
+            voiceStatus.setText("按住麦克风说话");
+        }
+    }
+
+    // 常用短语：现有链路只有语音上传队列，没有文本发送通道（网关/BLE 协议未动）。
+    // 先存本地自己的气泡并如实提示，通道打通后在此处接发送。
+    private void sendPhrase(String text) {
+        Store.addOwnHistory(this, System.currentTimeMillis(), text);
+        phrasePanel.setVisibility(View.GONE);
+        chatStatus.setText("已记录（文字发送通道待打通）");
+        refreshHistory();
+    }
+
+    // 底部圆形图标按钮（程序绘制，不依赖 emoji 字体）：1=键盘 2=麦克风
+    private class IconView extends View {
+        private final int type;
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        IconView(Context c, int type) {
+            super(c);
+            this.type = type;
+            int size = (int) (pageW * 0.17f);
+            setLayoutParams(new LinearLayout.LayoutParams(size, size));
+        }
+        @Override protected void onDraw(Canvas cv) {
+            float w = getWidth(), h = getHeight(), cx = w/2f, cy = h/2f;
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(Color.rgb(30,34,46));
+            cv.drawCircle(cx, cy, w*0.48f, p);
+            p.setColor(Color.WHITE);
+            float s = w * 0.26f;
+            if (type == 1) { // 键盘
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(w*0.045f);
+                cv.drawRoundRect(cx-s, cy-s*0.62f, cx+s, cy+s*0.62f, s*0.25f, s*0.25f, p);
+                p.setStyle(Paint.Style.FILL);
+                for (int r = 0; r < 2; r++)
+                    for (int i = -1; i <= 1; i++)
+                        cv.drawCircle(cx + i*s*0.55f, cy - s*0.28f + r*s*0.52f, w*0.035f, p);
+                cv.drawRoundRect(cx-s*0.55f, cy+s*0.30f, cx+s*0.55f, cy+s*0.45f, 4, 4, p);
+            } else { // 麦克风
+                float mw = s*0.72f;
+                cv.drawRoundRect(cx-mw/2, cy-s*1.05f, cx+mw/2, cy+s*0.25f, mw/2, mw/2, p);
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(w*0.055f);
+                p.setStrokeCap(Paint.Cap.ROUND);
+                cv.drawArc(cx-s*0.85f, cy-s*0.55f, cx+s*0.85f, cy+s*1.15f, 0, 180, false, p);
+                cv.drawLine(cx, cy+s*0.85f, cx, cy+s*1.25f, p);
+                p.setStyle(Paint.Style.FILL);
+            }
+        }
     }
 
     // 打断朗读：通知 CollectService 停 TTS/音频并 ack，界面立即复位
@@ -625,26 +844,45 @@ public class MainActivity extends Activity {
 
     private void refreshHistory() {
         if (historyList == null) return;
+        if (chatTime != null) {
+            java.util.Calendar cal = java.util.Calendar.getInstance();
+            chatTime.setText(String.format(java.util.Locale.US, "%d:%02d",
+                    cal.get(java.util.Calendar.HOUR_OF_DAY),
+                    cal.get(java.util.Calendar.MINUTE)));
+        }
         historyList.removeAllViews();
-        java.util.List<String> lines = Store.historyLines(this);
-        if (lines.isEmpty()) {
+        // 合并 Lisa 回复（深色靠左）与自己的话（棕色靠右），按时间从旧到新
+        java.util.List<String[]> msgs = new java.util.ArrayList<String[]>();
+        for (String l : Store.historyLines(this)) {
+            String[] pt = l.split("\t", 2);
+            if (pt.length == 2) msgs.add(new String[]{pt[0], "0", pt[1], l});
+        }
+        for (String l : Store.ownHistoryLines(this)) {
+            String[] pt = l.split("\t", 2);
+            if (pt.length == 2) msgs.add(new String[]{pt[0], "1", pt[1], l});
+        }
+        java.util.Collections.sort(msgs, new java.util.Comparator<String[]>() {
+            @Override public int compare(String[] a, String[] b) {
+                return Long.compare(Long.parseLong(a[0]), Long.parseLong(b[0]));
+            }
+        });
+        if (msgs.isEmpty()) {
             TextView empty = new TextView(this);
-            empty.setText("还没有消息");
-            empty.setTextSize(14);
-            empty.setTextColor(Color.rgb(120, 130, 150));
+            empty.setText("还没有消息，按住麦克风跟 Lisa 说话");
+            empty.setTextSize(13);
+            empty.setTextColor(Color.rgb(140,150,170));
             empty.setGravity(Gravity.CENTER);
             empty.setPadding(0, 40, 0, 0);
             historyList.addView(empty);
             return;
         }
-        // 清空全部：两段确认防误触；单条长按卡片删除
         TextView clear = new TextView(this);
         clear.setText(clearArmed ? "确认清空全部？" : "清空全部");
-        clear.setTextSize(13);
+        clear.setTextSize(12);
         clear.setTextColor(clearArmed
                 ? Color.rgb(248, 113, 113) : Color.rgb(120, 130, 150));
         clear.setGravity(Gravity.CENTER);
-        clear.setPadding(0, 4, 0, 18);
+        clear.setPadding(0, 2, 0, 14);
         clear.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (!clearArmed) {
@@ -663,46 +901,49 @@ public class MainActivity extends Activity {
             }
         });
         historyList.addView(clear);
-        java.text.SimpleDateFormat fmt =
-                new java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.US);
-        for (final String line : lines) {
-            String[] parts = line.split("\t", 2);
-            String when = "";
-            String text = line;
-            if (parts.length == 2) {
-                try { when = fmt.format(new java.util.Date(Long.parseLong(parts[0]))); }
-                catch (Exception ignored) {}
-                text = parts[1];
-            }
-            LinearLayout card = new LinearLayout(this);
-            card.setOrientation(LinearLayout.VERTICAL);
-            card.setBackground(makeCard());
-            card.setPadding(26, 18, 26, 20);
-            LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+        for (final String[] m : msgs) {
+            boolean mine = "1".equals(m[1]);
+            TextView bubble = new TextView(this);
+            bubble.setText(m[2]);
+            bubble.setTextSize(15);
+            bubble.setLineSpacing(0, 1.25f);
+            bubble.setTextColor(Color.WHITE);
+            bubble.setPadding(26, 16, 26, 18);
+            android.graphics.drawable.GradientDrawable bg =
+                    new android.graphics.drawable.GradientDrawable();
+            bg.setCornerRadius(34f);
+            bg.setColor(mine ? Color.rgb(166, 110, 66) : Color.rgb(36, 40, 52));
+            bubble.setBackground(bg);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(mine ? Gravity.RIGHT : Gravity.LEFT);
+            LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT);
-            cardLp.bottomMargin = 14;
-            card.setLayoutParams(cardLp);
-            TextView time = new TextView(this);
-            time.setText(when);
-            time.setTextSize(11);
-            time.setTextColor(Color.rgb(94, 234, 212));
-            time.setPadding(0, 0, 0, 6);
-            card.addView(time);
-            TextView body = new TextView(this);
-            body.setText(text);
-            body.setTextSize(15);
-            body.setLineSpacing(0, 1.25f);
-            body.setTextColor(Color.rgb(241, 245, 249));
-            card.addView(body);
-            card.setOnLongClickListener(new View.OnLongClickListener() {
+            rowLp.bottomMargin = 14;
+            row.setLayoutParams(rowLp);
+            LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            bubble.setMaxWidth((int) (pageW * 0.72f));
+            bubble.setLayoutParams(bLp);
+            final String rawLine = m[3];
+            bubble.setOnLongClickListener(new View.OnLongClickListener() {
                 @Override public boolean onLongClick(View v) {
-                    Store.deleteHistoryLine(MainActivity.this, line);
+                    Store.deleteHistoryLine(MainActivity.this, rawLine);
                     refreshHistory();
                     return true;
                 }
             });
-            historyList.addView(card);
+            row.addView(bubble);
+            historyList.addView(row);
+        }
+        if (chatScroll != null) {
+            chatScroll.post(new Runnable() {
+                @Override public void run() {
+                    chatScroll.fullScroll(View.FOCUS_DOWN);
+                }
+            });
         }
     }
 

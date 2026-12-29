@@ -38,6 +38,9 @@ targets:
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         LSRequiresIPhoneOS: true
         NSBluetoothAlwaysUsageDescription: "Muse for Watch 需要蓝牙连接手表，把手表语音转发到你自己的服务器，并把回复文字发回手表。"
+        NSLocalNetworkUsageDescription: "连接家里局域网的机器人，查看实时画面并遥控移动。"
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
           UISceneConfigurations: {}
@@ -61,8 +64,8 @@ targets:
         CODE_SIGN_ENTITLEMENTS: LisaGateway/LisaGateway.entitlements
         # 1 = iPhone only（手机网关，不需要 iPad 布局）
         TARGETED_DEVICE_FAMILY: "1"
-        MARKETING_VERSION: "1.3.2"
-        CURRENT_PROJECT_VERSION: "6"
+        MARKETING_VERSION: "1.4.0"
+        CURRENT_PROJECT_VERSION: "7"
 
 # 显式定义 scheme，CI 里 xcodebuild -scheme LisaGateway 才能在无头环境找到它。
 schemes:

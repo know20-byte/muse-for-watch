@@ -33,15 +33,45 @@ public final class Store {
     }
 
     public static synchronized void clearHistory(Context ctx) {
-        prefs(ctx).edit().remove("history").apply();
+        prefs(ctx).edit().remove("history").remove("ownHistory").apply();
+    }
+
+    // ---- 自己的话（常用短语等，聊天气泡靠右）：格式同 history ----
+    public static synchronized void addOwnHistory(Context ctx, long ts, String text) {
+        if (text == null) return;
+        text = text.replace('\n', ' ').replace('\r', ' ').replace('\t', ' ').trim();
+        if (text.length() == 0) return;
+        java.util.List<String> lines = ownHistoryLines(ctx);
+        lines.add(0, ts + "\t" + text);
+        while (lines.size() > 50) lines.remove(lines.size() - 1);
+        StringBuilder sb = new StringBuilder();
+        for (String l : lines) sb.append(l).append('\n');
+        prefs(ctx).edit().putString("ownHistory", sb.toString()).apply();
+    }
+
+    public static java.util.List<String> ownHistoryLines(Context ctx) {
+        java.util.List<String> out = new java.util.ArrayList<String>();
+        String h = prefs(ctx).getString("ownHistory", "");
+        if (h != null && h.length() > 0) {
+            for (String l : h.split("\n")) if (l.trim().length() > 0) out.add(l);
+        }
+        return out;
     }
 
     public static synchronized void deleteHistoryLine(Context ctx, String line) {
         java.util.List<String> lines = historyLines(ctx);
-        if (!lines.remove(line)) return;
-        StringBuilder sb = new StringBuilder();
-        for (String l : lines) sb.append(l).append('\n');
-        prefs(ctx).edit().putString("history", sb.toString()).apply();
+        if (lines.remove(line)) {
+            StringBuilder sb = new StringBuilder();
+            for (String l : lines) sb.append(l).append('\n');
+            prefs(ctx).edit().putString("history", sb.toString()).apply();
+            return;
+        }
+        java.util.List<String> own = ownHistoryLines(ctx);
+        if (own.remove(line)) {
+            StringBuilder sb = new StringBuilder();
+            for (String l : own) sb.append(l).append('\n');
+            prefs(ctx).edit().putString("ownHistory", sb.toString()).apply();
+        }
     }
 
     public static java.util.List<String> historyLines(Context ctx) {

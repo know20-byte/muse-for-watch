@@ -14,8 +14,13 @@ struct LisaGatewayApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
-                .environmentObject(gateway)
+            TabView {
+                ContentView()
+                    .environmentObject(gateway)
+                    .tabItem { Label("手表", systemImage: "applewatch") }
+                RobotView()
+                    .tabItem { Label("机器人", systemImage: "video.fill") }
+            }
         }
     }
 }
