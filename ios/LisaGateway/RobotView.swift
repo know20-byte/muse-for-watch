@@ -51,18 +51,14 @@ struct RobotView: View {
                     }
                     HStack { Spacer(); driveBtn("后退", "back", .green); Spacer() }
                 }
-                // 机械臂
+                // 机械臂：最上面6号爪子，最下面1号底座
                 VStack(spacing: 8) {
-                    HStack {
-                        driveBtn("臂左", "arm_left", .blue)
-                        driveBtn("臂抬", "arm_up", .blue)
-                        driveBtn("臂右", "arm_right", .blue)
-                    }
-                    HStack {
-                        driveBtn("张爪", "claw_open", .blue)
-                        driveBtn("臂降", "arm_down", .blue)
-                        driveBtn("合爪", "claw_close", .blue)
-                    }
+                    servoRow("6号 爪子", "servo6", "张开", "闭合")
+                    servoRow("5号 腕旋转", "servo5", "左转", "右转")
+                    servoRow("4号 腕俯仰", "servo4", "向后", "向前")
+                    servoRow("3号 肘", "servo3", "向后", "向前")
+                    servoRow("2号 肩", "servo2", "向后", "向前")
+                    servoRow("1号 底座", "servo1", "左转", "右转")
                 }
             }
             .padding()
@@ -78,6 +74,14 @@ struct RobotView: View {
             .background(color)
             .foregroundColor(.white)
             .cornerRadius(12)
+    }
+
+    private func servoRow(_ name: String, _ code: String, _ l: String, _ r: String) -> some View {
+        HStack {
+            driveBtn("◀ " + l, code + "_minus", .blue)
+            Text(name).frame(maxWidth: .infinity)
+            driveBtn(r + " ▶", code + "_plus", .blue)
+        }
     }
 
     private func send(_ action: String) {
