@@ -3,7 +3,7 @@ import SwiftUI
 /// 机器人遥控页：MJPEG 实时画面 + 底盘方向键 + 机械臂微调。
 /// 服务器是家里 Mac 的 robot-receiver（局域网）。
 struct RobotView: View {
-    @AppStorage("robotBaseURL") private var baseURL = "http://192.168.1.5:8792"
+    @AppStorage("robotBaseURL") private var baseURL = "http://100.108.137.70:8792"
     @StateObject private var stream = MJPEGStream()
     @State private var msg = ""
     @State private var showSettings = false

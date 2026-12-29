@@ -64,8 +64,8 @@ targets:
         CODE_SIGN_ENTITLEMENTS: LisaGateway/LisaGateway.entitlements
         # 1 = iPhone only（手机网关，不需要 iPad 布局）
         TARGETED_DEVICE_FAMILY: "1"
-        MARKETING_VERSION: "1.4.0"
-        CURRENT_PROJECT_VERSION: "7"
+        MARKETING_VERSION: "1.4.1"
+        CURRENT_PROJECT_VERSION: "8"
 
 # 显式定义 scheme，CI 里 xcodebuild -scheme LisaGateway 才能在无头环境找到它。
 schemes:
