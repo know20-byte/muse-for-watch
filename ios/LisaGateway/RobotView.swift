@@ -119,10 +119,17 @@ final class MJPEGStream: NSObject, ObservableObject, URLSessionDataDelegate {
     func start(_ urlString: String) {
         stop()
         guard let url = URL(string: urlString) else { return }
+        var req = URLRequest(url: url)
+        // 画面接口已加钥匙锁: 与 /drive 一样带 driveToken
+        if let u = Bundle.main.url(forResource: "PrefilledConfig", withExtension: "plist"),
+           let d = NSDictionary(contentsOf: u) as? [String: String],
+           let t = d["driveToken"] {
+            req.setValue(t, forHTTPHeaderField: "X-Drive-Token")
+        }
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 15
         session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
-        task = session?.dataTask(with: url)
+        task = session?.dataTask(with: req)
         task?.resume()
     }
 
